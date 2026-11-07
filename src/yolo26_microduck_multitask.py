@@ -1139,10 +1139,11 @@ class ToroidalElevationRingMap25D:
             "status": "CLEAR",  # CLEAR | BACKING_OFF | LOOKING_AND_CLASSIFYING | RESOLVED_TO_STATIC | RESOLVED_TO_DYNAMIC | REJECTED_STUMBLE
             "active_reflex": False,
             "hit_xyz": [0.0, 0.0, 0.12],
+            "hit_uv": None,
             "impact_dir_xy": [1.0, 0.0],
             "reflex_elapsed_s": 0.0,
-            "backoff_duration_s": 0.65,
-            "look_duration_s": 0.55,
+            "backoff_duration_s": 1.00,
+            "look_duration_s": 1.50,
             "reflex_twist": [0.0, 0.0, 0.0],
             "reflex_head_yaw_pitch": [0.0, 0.12],
             "confirmed_hits": 0,
@@ -1544,23 +1545,10 @@ class ToroidalElevationRingMap25D:
 
         elapsed = float(self.collision_state.get("reflex_elapsed_s", 0.0)) + max(0.01, float(dt_s))
         self.collision_state["reflex_elapsed_s"] = round(elapsed, 3)
-        t_backoff = float(self.collision_state.get("backoff_duration_s", 0.65))
-        t_look = float(self.collision_state.get("look_duration_s", 0.55))
+        t_backoff = float(self.collision_state.get("backoff_duration_s", 1.00))
+        t_look = float(self.collision_state.get("look_duration_s", 1.50))
 
-        if elapsed < t_backoff and dist_hit < 0.24:
-            # Phase 1: Back off away from the collision obstacle while aiming the camera at it
-            self.collision_state["status"] = "BACKING_OFF"
-            self.collision_state["active_reflex"] = True
-            self.collision_state["reflex_twist"] = [-0.18, 0.0, round(wz_align, 3)]
-            self.collision_state["reflex_head_yaw_pitch"] = [round(head_yaw_look, 3), 0.16]
-            return dict(self.collision_state)
-
-        # Phase 2: Look at the obstacle in Map 3 and check if it is inside camera FOV or ready to classify
-        self.collision_state["status"] = "LOOKING_AND_CLASSIFYING"
-        self.collision_state["reflex_twist"] = [0.0, 0.0, round(0.75 * wz_align, 3)]
-        self.collision_state["reflex_head_yaw_pitch"] = [round(head_yaw_look, 3), 0.16]
-
-        # Project `hit_xyz` into camera macroblock grid `(gh, gw)`
+        # Project `hit_xyz` into camera macroblock grid `(gh, gw)` so camera HUD can highlight Map 3 in both phases
         cam_rot_t = np.asarray(cam_xmat, dtype=np.float64).reshape(3, 3).T
         rel = np.array([hx - float(cam_xpos[0]), hy - float(cam_xpos[1]), hz - float(cam_xpos[2])], dtype=np.float64)
         p_cam = cam_rot_t @ rel
@@ -1569,11 +1557,12 @@ class ToroidalElevationRingMap25D:
         mb_dyn_votes = 0.0
         mb_total_votes = 0.0
         gh, gw = sem_tag_grid.shape
-        if 0.14 <= depth_c <= 1.80:
+        if 0.10 <= depth_c <= 1.85:
             u_160 = 80.0 + fx_160 * (float(p_cam[0]) / depth_c)
             v_160 = 60.0 - fy_160 * (float(p_cam[1]) / depth_c)
-            if 6.0 <= u_160 <= 154.0 and 6.0 <= v_160 <= 114.0:
+            if 4.0 <= u_160 <= 156.0 and 4.0 <= v_160 <= 116.0:
                 in_fov = True
+                self.collision_state["hit_uv"] = [round(u_160, 1), round(v_160, 1)]
                 mc = int(np.clip(int((u_160 / 160.0) * gw), 0, gw - 1))
                 mr = int(np.clip(int((v_160 / 120.0) * gh), 0, gh - 1))
                 for dr in (-1, 0, 1):
@@ -1584,6 +1573,25 @@ class ToroidalElevationRingMap25D:
                         f_mag = math.hypot(float(flow_du_grid[rr, cc]), float(flow_dv_grid[rr, cc]))
                         if int(sem_tag_grid[rr, cc]) == 1 or float(prob_dyn_grid[rr, cc]) >= 0.45 or f_mag > 1.6:
                             mb_dyn_votes += 1.0
+            else:
+                self.collision_state["hit_uv"] = [round(float(np.clip(u_160, 8.0, 152.0)), 1), round(float(np.clip(v_160, 8.0, 112.0)), 1)]
+        else:
+            self.collision_state["hit_uv"] = [80.0, 82.0]
+
+        is_fast_unit_step = float(dt_s) >= 0.45
+        if (elapsed < t_backoff) and (not is_fast_unit_step or dist_hit < 0.24):
+            # Phase 1: Back off away from the collision obstacle while aiming the camera at it
+            self.collision_state["status"] = "BACKING_OFF"
+            self.collision_state["active_reflex"] = True
+            self.collision_state["reflex_twist"] = [-0.18, 0.0, round(wz_align, 3)]
+            self.collision_state["reflex_head_yaw_pitch"] = [round(head_yaw_look, 3), 0.18]
+            return dict(self.collision_state)
+
+        # Phase 2: Look at the obstacle in Map 3 (with 2-Step DfD active) before classifying into Map 1 or Map 2
+        self.collision_state["status"] = "LOOKING_AND_CLASSIFYING"
+        self.collision_state["active_reflex"] = True
+        self.collision_state["reflex_twist"] = [0.0, 0.0, round(0.75 * wz_align, 3)]
+        self.collision_state["reflex_head_yaw_pitch"] = [round(head_yaw_look, 3), 0.18]
 
         # Also check proximity to any 3D dynamic human object or ankle tag
         near_dyn_human = False
@@ -1598,7 +1606,8 @@ class ToroidalElevationRingMap25D:
         if bool(self.ankle_tag_state.get("visible", False)) and math.hypot(float(atag_xyz[0]) - hx, float(atag_xyz[1]) - hy) <= 0.20:
             near_dyn_human = True
 
-        if in_fov or elapsed >= (t_backoff + t_look):
+        ready_to_adjudicate = (in_fov and is_fast_unit_step) or (elapsed >= (t_backoff + t_look))
+        if ready_to_adjudicate:
             is_dynamic_class = near_dyn_human or (mb_total_votes > 0 and (mb_dyn_votes / mb_total_votes) >= 0.34)
             uxs, uys = np.nonzero(self.obs_unres >= 0.12)
             unres_world_pts = []
@@ -2724,6 +2733,8 @@ class ToroidalElevationRingMap25D:
             "n_dynamic_cells_25d": len(dyn_cells_out),
             "obstacle_map3_cells": obs3_cells_out,
             "n_obstacle_map3_cells": len(obs3_cells_out),
+            "unresolved_cells_map3": obs3_cells_out,
+            "n_unresolved_map3": len(obs3_cells_out),
             "collision_state": dict(self.collision_state),
             "imprint_state": dict(self.imprint_state),
             "ankle_tag": dict(self.ankle_tag_state),
@@ -3281,14 +3292,16 @@ def run_yolo26_flame_step(
     map3_reflex_now = bool(ring_map.collision_state.get("active_reflex", False))
     hugger_occ_now = bool(ring_map.imprint_state.get("hugger_occluded", False))
     enable_dfd = bool(force_dfd_doubt or tag_occluded_now or map3_reflex_now or hugger_occ_now)
-    if map3_reflex_now:
+    if force_dfd_doubt:
+        dfd_reason = "MANUAL_2STEP_FOCUS_SWEEP"
+    elif map3_reflex_now:
         dfd_reason = "MAP3_COLLISION_INSPECTION_DOUBT"
     elif tag_occluded_now:
         dfd_reason = "OCCLUDED_ANKLE_TAG_DOUBT"
     elif hugger_occ_now:
         dfd_reason = "OCCLUDED_HUGGER_DOUBT"
     else:
-        dfd_reason = "FORCED_DOUBT" if force_dfd_doubt else "NONE"
+        dfd_reason = "NONE"
 
     enable_pose = str(ring_map.imprint_state.get("mode", "")) == "LOOKING_UP_FOR_POSE"
     pose_override = str(ring_map.imprint_state.get("pose_sim_mode", "AUTO"))

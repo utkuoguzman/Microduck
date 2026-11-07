@@ -474,6 +474,45 @@ def solve_dmvio_vs_gp_keyframe_step(
     }
 
 
+def _get_head_self_geom_ids(model: mujoco.MjModel) -> List[int]:
+    """Return geom IDs of the robot's own neck/head shell so `head_camera` never renders dark interior self-meshes."""
+    body_names = {"neck", "neck_pitch", "yaw_roll_motion", "jaw_soft"}
+    body_ids = set()
+    for b_idx in range(model.nbody):
+        b_name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, b_idx)
+        if b_name in body_names:
+            body_ids.add(b_idx)
+    geom_ids = []
+    for g_idx in range(model.ngeom):
+        if int(model.geom_bodyid[g_idx]) in body_ids:
+            geom_ids.append(g_idx)
+    return geom_ids
+
+
+def _render_head_camera_unoccluded(
+    renderer: mujoco.Renderer,
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    self_geom_ids: List[int],
+    depth: bool = False,
+) -> np.ndarray:
+    """Render `head_camera` with neck/head self-meshes temporarily hidden so they never cast black polygons into the camera FOV."""
+    saved_alphas = [float(model.geom_rgba[g, 3]) for g in self_geom_ids]
+    try:
+        for g in self_geom_ids:
+            model.geom_rgba[g, 3] = 0.0
+        if depth:
+            renderer.enable_depth_rendering()
+        renderer.update_scene(data, camera="head_camera")
+        out = renderer.render().copy()
+    finally:
+        if depth:
+            renderer.disable_depth_rendering()
+        for g, a in zip(self_geom_ids, saved_alphas):
+            model.geom_rgba[g, 3] = a
+    return out
+
+
 def run_experiment() -> dict:
     DualBackendPolicy.USE_NUMPY_BACKEND = True
     xgo_policy_mod.Policy = DualBackendPolicy
@@ -482,6 +521,7 @@ def run_experiment() -> dict:
 
     bridge = MuJoCoXgoDuckBridge(hil_udp_port=9539)
     renderer = mujoco.Renderer(bridge.model, height=240, width=320)
+    head_self_geom_ids = _get_head_self_geom_ids(bridge.model)
 
     class _SimClock:
         @staticmethod
@@ -630,8 +670,7 @@ def run_experiment() -> dict:
 
                 # Capture last 3 ticks (spanning ~20 ms) to composite a genuine rolling-shutter image!
                 if tick >= ticks_per_kf - 3:
-                    renderer.update_scene(bridge.data, camera="head_camera")
-                    rgb_320_tick = renderer.render().copy()
+                    rgb_320_tick = _render_head_camera_unoccluded(renderer, bridge.model, bridge.data, head_self_geom_ids, depth=False)
                     sub_frames_rgb.append(rgb_320_tick[::2, ::2].copy())
                     gw, gqx, gqy, gqz = bridge.data.qpos[3:7]
                     byaw = math.atan2(2.0 * (gw * gqz + gqx * gqy), 1.0 - 2.0 * (gqy * gqy + gqz * gqz))
@@ -657,10 +696,7 @@ def run_experiment() -> dict:
             cam_yaw_rate = 0.65 * inst_neck_rate + 0.35 * inst_body_rate
 
             # Render OpenGL Depth Buffer (320x240 -> downsample 2x2 to 160x120 for DM-VIO & FLAME)
-            renderer.enable_depth_rendering()
-            renderer.update_scene(bridge.data, camera="head_camera")
-            depth_320 = renderer.render().copy()
-            renderer.disable_depth_rendering()
+            depth_320 = _render_head_camera_unoccluded(renderer, bridge.model, bridge.data, head_self_geom_ids, depth=True)
             depth_img = depth_320[::2, ::2].copy()
             cam_xpos = bridge.data.cam_xpos[0].copy()
             cam_xmat = bridge.data.cam_xmat[0].reshape(3, 3).copy()
@@ -797,7 +833,7 @@ def run_experiment() -> dict:
 
             # Run Unified 3-Head YOLO26-Microduck (Depth + InstanceSeg + Pose) + 2-Step DfD + 2x2 Textured 2.5D Mesh + Map 1/2/3 & Party Trick
             ring_map.update_kalman_points([(0.52, 0.12, 0.14, 1e-4)])
-            # Exercise Step 1 (Map 3 Bump Reflex), Step 4 ('look up' No-Pose vs Hugging Imprint), and Step 6 ('cut it out' Return to Mother) across the 24-KF timeline
+            # Exercise Step 1 (Map 3 Bump Reflex), Step 2 (Manual 2-Step DfD), Step 4 ('look up' No-Pose vs Hugging Imprint), and Step 6 ('cut it out' Return to Mother) across the 24-KF timeline
             if kf_idx == 6:
                 ring_map.detect_and_handle_body_collision(
                     duck_xy=(gp_pose.x, gp_pose.y),
@@ -809,8 +845,10 @@ def run_experiment() -> dict:
                     pitch_rad=gpitch,
                     contact_height_m=0.11,
                 )
-            elif kf_idx in (7, 8) and ring_map.collision_state.get("active_reflex", False):
-                ring_map.collision_state["reflex_elapsed_s"] = float(ring_map.collision_state.get("reflex_elapsed_s", 0.0)) + 0.55
+            elif kf_idx == 7 and ring_map.collision_state.get("active_reflex", False):
+                ring_map.collision_state["reflex_elapsed_s"] = 1.15  # Phase 2: LOOKING_AND_CLASSIFYING (Map 3 still visible!)
+            elif kf_idx == 9 and ring_map.collision_state.get("active_reflex", False):
+                ring_map.collision_state["reflex_elapsed_s"] = 2.60  # Ready to resolve Map 3 -> Map 1/Map 2!
             if kf_idx == 14:
                 ring_map.trigger_look_up(pose_sim_mode="NO_POSE")
             elif kf_idx == 17:
@@ -843,6 +881,7 @@ def run_experiment() -> dict:
                 dt_s=(0.42 if kf_idx >= 14 else dt_kf),
                 render_windows=False,
                 use_ankle_goal=True,
+                force_dfd_doubt=(kf_idx in (10, 11)),
                 stranger_world_xyz=(0.68, 0.24, 0.22),
             )
 
@@ -1102,7 +1141,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-top:8px; padding:8px 12px; background:rgba(30,27,75,0.65); border:1px solid rgba(192,132,252,0.45); border-radius:8px;">
         <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px;">
           <span style="font-size:12px; font-weight:700; color:#e879f9;">🎙️ Whistle Party Trick &amp; Map 3 Reflex:</span>
-          <button class="btn" onclick="triggerPartyCommand('bump_map3')" style="border-color:#d946ef; color:#f5d0fe;" title="Step 1 (Key B): Simulate Blind-Spot Body Collision -> Record in Map 3 (Obstacle Map) -> Back Off (-0.18 m/s), Look Down, & Assign to Map 1 (Static) or Map 2 (Dynamic)">💥 Bump Body → Map 3 (Key B)</button>
+          <button class="btn" id="btn-trigger-dfd" onclick="triggerPartyCommand('trigger_dfd')" style="border-color:#38bdf8; color:#7dd3fc;" title="Step 2 (Key V): Manually Trigger 2-Step Thin-Lens Focus/Defocus Depth Estimation Sweep (d_near=0.35m, d_far=1.10m) across the entire 16x12 visual space!">🔍 2-Step Lens Focus DfD (Key V)</button>
+          <button class="btn" id="btn-bump-map3" onclick="triggerPartyCommand('bump_map3')" style="border-color:#d946ef; color:#f5d0fe;" title="Step 1 (Key B): Simulate Blind-Spot Body Collision -> Record in Map 3 (Obstacle Map) -> Back Off (-0.18 m/s), Look Down w/ 2-Step DfD, & Assign to Map 1 (Static) or Map 2 (Dynamic)">💥 Bump Body → Map 3 (Key B)</button>
           <button class="btn" onclick="triggerPartyCommand('look_up_hug')" style="border-color:#4ade80; color:#bbf7d0;" title="Step 4 (Key U): Say 'look up' w/ Hugging (Arms-Crossed) Key Pose -> yolo26n-pose triggers yolo26n-seg Imprint & 2.5D Follow!">🤗 Whistle: &quot;look up&quot; + Hug Pose → Imprint (Key U)</button>
           <button class="btn" onclick="triggerPartyCommand('look_up_no_pose')" style="border-color:#fbbf24; color:#fef08a;" title="Step 4 (Key I): Say 'look up' w/ NO Key Pose -> yolo26n-pose sees no hug -> Microduck tilts head CONFUSED & refuses to imprint!">🤔 Whistle: &quot;look up&quot; (No Pose → Confused, Key I)</button>
           <button class="btn" onclick="triggerPartyCommand('cut_it_out')" style="border-color:#38bdf8; color:#bae6fd;" title="Step 6 (Key C): Say 'cut it out' -> Break Hugger Imprint, Scan w/ yolo26n-seg for Original Mother + Ankle Tag, Return & Reset!">🛑 Whistle: &quot;cut it out&quot; → Return to Mother (Key C)</button>
@@ -1275,8 +1315,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div style="background:rgba(15,23,42,0.85); border:1px solid rgba(232,121,249,0.45); border-radius:8px; padding:8px 10px;">
           <div style="font-weight:700; color:#e879f9; margin-bottom:6px;">🧠 6. Perception Reflex &amp; Party-Trick Behaviors</div>
           <div style="display:flex; flex-wrap:wrap; gap:6px;">
+            <button class="btn" onclick="triggerPartyCommand('trigger_dfd')" style="border-color:#38bdf8; color:#7dd3fc;" title="Step 2 (Key V): Manually Trigger 2-Step Thin-Lens Focus/Defocus Depth Estimation Sweep (d_near=0.35m, d_far=1.10m) across all 16x12 macroblocks">🔍 2-Step Focus Depth (DfD)</button>
             <button class="btn" onclick="moveAnkleTarget(0.78, 0.19, false)" title="Occlude Ankle Tag behind Bollard -> Triggers Anxious Sprint (vx=0.35 m/s, scale=1.35x) + 2-Step DfD">🔥 Anxious Occlusion Sprint</button>
-            <button class="btn" onclick="triggerPartyCommand('bump_map3')" title="Step 1: Stamp Map 3 -> Back-Off (vx=-0.18 m/s) -> Look-At (pitch=+0.16 rad) -> Assign Map 1/2">💥 Map 3 Back-Off &amp; Inspect</button>
+            <button class="btn" onclick="triggerPartyCommand('bump_map3')" style="border-color:#d946ef; color:#f5d0fe;" title="Step 1 (Key B): Stamp Map 3 -> Back-Off (vx=-0.18 m/s) -> Look-At (pitch=+0.18 rad) w/ 2-Step DfD -> Assign Map 1/2">💥 Map 3 Back-Off &amp; Inspect</button>
             <button class="btn" onclick="triggerPartyCommand('look_up_hug')" title="Step 4: Pitch head UP (-0.45 rad) -> yolo26n-pose detects Hugging Pose -> yolo26n-seg Imprint &amp; Follow">🤗 Hug-Pose Imprint Follow</button>
             <button class="btn" onclick="triggerPartyCommand('look_up_no_pose')" title="Step 4: Pitch head UP (-0.45 rad) -> No key pose -> Confused Head-Roll Shake (±0.35 rad)">🤔 Confused Head-Roll Tilt</button>
             <button class="btn" onclick="triggerPartyCommand('cut_it_out')" title="Step 6: Break Stranger Imprint -> Spin Scan (wz=1.10 rad/s) w/ yolo26n-seg for Mother -> Return">🛑 Return-to-Mother Spin</button>
@@ -1307,15 +1348,29 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     let autoHeadScan = true;
     let manualHeadYaw = 0.0;
 
-    // Preload base64 images for all keyframes
+    // Preload base64 images for all keyframes and maintain last-decoded fallback so canvases NEVER flash black during async decode!
     const cleanImgs = [], rsImgs = [];
+    const lastValidImgCache = { clean: null, rs: null };
+    function getReadyImg(imgArr, idx, cacheKey) {
+      for (let i = Math.min(idx, imgArr.length - 1); i >= 0; i--) {
+        const im = imgArr[i];
+        if (im && im.complete && im.naturalWidth > 0) {
+          if (cacheKey) lastValidImgCache[cacheKey] = im;
+          return im;
+        }
+      }
+      return cacheKey ? lastValidImgCache[cacheKey] : null;
+    }
     function syncImagesFromBench() {
       while (cleanImgs.length < BENCH.keyframes.length) {
         const idx = cleanImgs.length;
         const k = BENCH.keyframes[idx];
         const ic = new Image(); ic.src = k.img_clean_b64; cleanImgs.push(ic);
         const ir = new Image(); ir.src = k.img_rs_b64; rsImgs.push(ir);
-        if (idx === 0 || idx === BENCH.keyframes.length - 1) ic.onload = () => renderAll();
+        if (idx === 0 || idx === BENCH.keyframes.length - 1) {
+          ic.onload = () => renderAll();
+          ir.onload = () => renderAll();
+        }
       }
       document.getElementById('rng-kf').max = Math.max(0, BENCH.keyframes.length - 1);
     }
@@ -1407,8 +1462,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       const showRs = document.getElementById('chk-show-rs-img').checked;
       const showYolo = document.getElementById('chk-show-yolo26') && document.getElementById('chk-show-yolo26').checked;
-      const img = showRs ? rsImgs[curKf] : cleanImgs[curKf];
-      if (img && img.complete) {
+      const img = getReadyImg(showRs ? rsImgs : cleanImgs, curKf, showRs ? 'rs' : 'clean');
+      if (img) {
         ctx.imageSmoothingEnabled = false;
         ctx.drawImage(img, 0, 0, W, H);
       }
@@ -1497,12 +1552,31 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             ctx.fillText(`🔥 OCCLUDED → ANXIOUS SPRINT (0.35m/s) → Last3D:(${lxyz[0].toFixed(2)},${lxyz[1].toFixed(2)},${lxyz[2].toFixed(2)}m)`, 10, 19);
           }
         }
-        // 5. Step 2: 2-Step Differential Depth-from-Defocus (DfD) Banner when "In Doubt"
+        // 5. Step 1 (Map 3 Obstacle Reflex) & Step 2 (2-Step Differential Depth-from-Defocus DfD) Overlays
+        const colState = yf.collision_state || rm.collision_state || {};
+        const map3CellsCam = rm.obstacle_map3_cells || rm.unresolved_cells_map3 || [];
+        if (colState.active_reflex || map3CellsCam.length > 0) {
+          const huv = colState.hit_uv || [80.0, 78.0];
+          const hxyz = colState.hit_xyz || [0.12, 0.0, 0.12];
+          const bx = Math.max(8, (huv[0] - 20) * sx), by = Math.max(24, (huv[1] - 18) * sy);
+          const bw = 40 * sx, bh = 36 * sy;
+          ctx.fillStyle = 'rgba(217, 70, 239, 0.25)';
+          ctx.strokeStyle = '#d946ef';
+          ctx.lineWidth = 2.6;
+          ctx.fillRect(bx, by, bw, bh);
+          ctx.strokeRect(bx, by, bw, bh);
+          ctx.fillStyle = 'rgba(74, 4, 78, 0.92)';
+          ctx.fillRect(6, 28, W - 12, 20);
+          ctx.strokeRect(6, 28, W - 12, 20);
+          ctx.fillStyle = '#f5d0fe';
+          ctx.font = 'bold 9.5px monospace';
+          ctx.fillText(`🟪 MAP 3 [${colState.status}]: (${hxyz[0].toFixed(2)},${hxyz[1].toFixed(2)})m (${map3CellsCam.length} cells) t=${colState.reflex_elapsed_s || 0}s`, 10, 41);
+        }
         const dfd = yf.dfd_state || yf.dfd_2step;
         if (dfd && dfd.active) {
-          ctx.fillStyle = 'rgba(12, 74, 110, 0.90)';
+          ctx.fillStyle = 'rgba(12, 74, 110, 0.92)';
           ctx.strokeStyle = '#38bdf8';
-          ctx.lineWidth = 1.4;
+          ctx.lineWidth = 1.6;
           ctx.fillRect(6, H - 44, W - 12, 18);
           ctx.strokeRect(6, H - 44, W - 12, 18);
           ctx.fillStyle = '#7dd3fc';
@@ -1624,9 +1698,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const yf = kf.yolo26_flame;
         const rm = yf.ring_map;
         const meshTris = rm.world_mesh_tris || yf.triangles || [];
+        const map3Cells = rm.obstacle_map3_cells || rm.unresolved_cells_map3 || [];
         nMap1 = meshTris.length;
         nMap2 = rm.dynamic_cells_25d ? rm.dynamic_cells_25d.length : 0;
-        nMap3 = rm.unresolved_cells_map3 ? rm.unresolved_cells_map3.length : 0;
+        nMap3 = map3Cells.length;
 
         const rb = document.getElementById('lbl-ring-badge');
         if (rb) {
@@ -1731,24 +1806,31 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         // =========================================================================
         // 3. MAP 3 — UNRESOLVED COLLISION OBSTACLE MAP (Neon Magenta `#d946ef`)
         // =========================================================================
-        if (rm.unresolved_cells_map3 && rm.unresolved_cells_map3.length > 0) {
-          for (const mc of rm.unresolved_cells_map3) {
+        const col3 = yf.collision_state || rm.collision_state || {};
+        if (map3Cells.length > 0) {
+          for (const mc of map3Cells) {
             const cb = proj3D(mc.x, mc.y, 0.0);
-            const ct = proj3D(mc.x, mc.y, mc.z || 0.15);
+            const ct = proj3D(mc.x, mc.y, Math.max(0.15, mc.z || 0.15));
             ctx.strokeStyle = '#d946ef';
-            ctx.lineWidth = 3.0;
+            ctx.lineWidth = 3.4;
             ctx.beginPath(); ctx.moveTo(cb[0], cb[1]); ctx.lineTo(ct[0], ct[1]); ctx.stroke();
             ctx.fillStyle = '#e879f9';
-            ctx.beginPath(); ctx.arc(ct[0], ct[1], 5.0, 0, Math.PI * 2); ctx.fill();
+            ctx.beginPath(); ctx.arc(ct[0], ct[1], 5.5, 0, Math.PI * 2); ctx.fill();
             ctx.strokeStyle = '#ffffff';
-            ctx.lineWidth = 1.2;
+            ctx.lineWidth = 1.4;
             ctx.stroke();
           }
-          const m0 = rm.unresolved_cells_map3[0];
-          const cm0 = proj3D(m0.x, m0.y, (m0.z || 0.15) + 0.04);
+          const m0 = map3Cells[0];
+          const cm0 = proj3D(m0.x, m0.y, (m0.z || 0.15) + 0.05);
           ctx.fillStyle = '#f5d0fe';
           ctx.font = 'bold 10px monospace';
-          ctx.fillText(`🟪 MAP 3: BUMP OBSTACLE (${rm.unresolved_cells_map3.length} cells)`, cm0[0] + 8, cm0[1] - 4);
+          ctx.fillText(`🟪 MAP 3: BUMP [${col3.status || 'INSPECTING'}] (${map3Cells.length} cells)`, cm0[0] + 8, cm0[1] - 4);
+        } else if (col3.status && col3.status.startsWith('RESOLVED_') && col3.hit_xyz) {
+          const [hx, hy, hz] = col3.hit_xyz;
+          const cr = proj3D(hx, hy, (hz || 0.14) + 0.05);
+          ctx.fillStyle = col3.last_assigned_map === 'MAP2_DYNAMIC' ? '#fb923c' : '#7dd3fc';
+          ctx.font = 'bold 9.5px monospace';
+          ctx.fillText(`✅ Bump Resolved -> ${col3.last_assigned_map}`, cr[0] + 6, cr[1] - 4);
         }
 
         // =========================================================================
@@ -1956,21 +2038,43 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         }
       }
 
-      // 4. MAP 3 (Unresolved Body-Collision Obstacle Map `#d946ef` Neon Magenta)
-      if (rm.unresolved_cells_map3 && rm.unresolved_cells_map3.length > 0) {
-        for (const mc of rm.unresolved_cells_map3) {
+      // 4. MAP 3 (Unresolved Body-Collision Obstacle Map `#d946ef` Neon Magenta + C-Space Halo)
+      const map3CellsD = rm.obstacle_map3_cells || rm.unresolved_cells_map3 || [];
+      const colD = yf.collision_state || rm.collision_state || {};
+      if (map3CellsD.length > 0) {
+        for (const mc of map3CellsD) {
+          const [px, py] = w2p(mc.x, mc.y);
+          ctx.fillStyle = 'rgba(217, 70, 239, 0.12)';
+          ctx.beginPath(); ctx.arc(px, py, rSoftPx, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = 'rgba(232, 121, 249, 0.22)';
+          ctx.beginPath(); ctx.arc(px, py, rHardPx, 0, Math.PI * 2); ctx.fill();
+        }
+        for (const mc of map3CellsD) {
           const [px, py] = w2p(mc.x, mc.y);
           ctx.fillStyle = '#d946ef';
           ctx.strokeStyle = '#fdf4ff';
-          ctx.lineWidth = 1.3;
-          ctx.fillRect(px - 4.5, py - 4.5, 9, 9);
-          ctx.strokeRect(px - 4.5, py - 4.5, 9, 9);
+          ctx.lineWidth = 1.4;
+          ctx.fillRect(px - 4.8, py - 4.8, 9.6, 9.6);
+          ctx.strokeRect(px - 4.8, py - 4.8, 9.6, 9.6);
         }
-        const m0 = rm.unresolved_cells_map3[0];
+        const m0 = map3CellsD[0];
         const [mx0, my0] = w2p(m0.x, m0.y);
         ctx.strokeStyle = '#e879f9';
+        ctx.lineWidth = 2.0;
+        ctx.beginPath(); ctx.arc(mx0, my0, 15, 0, Math.PI * 2); ctx.stroke();
+        ctx.fillStyle = '#f5d0fe';
+        ctx.font = 'bold 9.5px monospace';
+        ctx.fillText(`🟪 MAP 3 [${colD.status || 'BUMP'}] (${map3CellsD.length})`, Math.min(W - 140, mx0 + 14), Math.max(padT + 12, my0 - 6));
+      } else if (colD.status && colD.status.startsWith('RESOLVED_') && colD.hit_xyz) {
+        const [mx0, my0] = w2p(colD.hit_xyz[0], colD.hit_xyz[1]);
+        ctx.strokeStyle = colD.last_assigned_map === 'MAP2_DYNAMIC' ? '#f97316' : '#38bdf8';
         ctx.lineWidth = 1.8;
-        ctx.beginPath(); ctx.arc(mx0, my0, 14, 0, Math.PI * 2); ctx.stroke();
+        ctx.setLineDash([3, 2]);
+        ctx.beginPath(); ctx.arc(mx0, my0, 12, 0, Math.PI * 2); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = colD.last_assigned_map === 'MAP2_DYNAMIC' ? '#fed7aa' : '#bae6fd';
+        ctx.font = 'bold 9px monospace';
+        ctx.fillText(`✅ Bump->${colD.last_assigned_map}`, Math.min(W - 130, mx0 + 12), Math.max(padT + 12, my0 - 4));
       }
 
       // 5. Incremental D* Lite Shortest Path (`planned_path_xyz`) + Waypoint Nodes + 3D Goal (`#22c55e` Lime-Green)
@@ -2091,13 +2195,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       document.getElementById('win-depth-badge').textContent =
         `LUT q:[${yf.lut_min_q}..${yf.lut_max_q}] | α=${yf.alpha} β=${yf.beta}${dfdBadge} | ${yf.infer_ms || 0}ms`;
 
-      const img = cleanImgs[curKf];
+      const img = getReadyImg(cleanImgs, curKf, 'clean');
       const paneW = 202, paneH = 222, topY = 8;
 
       // =========================================================================
       // PANE 1A (x=6, y=8): Head 1 (`yolo26n-depth.pt`) 16x12 Log-Depth LUT `q_u8` & Metric Depth `d_m`
       // =========================================================================
-      if (img && img.complete) {
+      if (img) {
         ctx.drawImage(img, 6, topY, paneW, paneH);
       }
       const nRowsD = (yf.depth_grid_m && yf.depth_grid_m.length) ? yf.depth_grid_m.length : 12;
@@ -2257,7 +2361,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       document.getElementById('win-sem-badge').textContent =
         `Seg:STATIC=${yf.n_static_mb}|DYN=${yf.n_dynamic_mb} | Persons=${nInst} | Pose:${poseH3.pose_name || 'INACTIVE'}`;
 
-      const img = cleanImgs[curKf];
+      const img = getReadyImg(cleanImgs, curKf, 'clean');
       const paneW = 202, paneH = 222, topY = 8;
       const nRowsS = (yf.sem_tag_grid && yf.sem_tag_grid.length) ? yf.sem_tag_grid.length : 12;
       const nColsS = (yf.sem_tag_grid && yf.sem_tag_grid[0]) ? yf.sem_tag_grid[0].length : 16;
@@ -2266,7 +2370,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       // =========================================================================
       // PANE 2A (x=6, y=8): Head 2 (`yolo26n-seg.pt`) Person Instance Masks + Boxes + VC4 Flow
       // =========================================================================
-      if (img && img.complete) {
+      if (img) {
         ctx.drawImage(img, 6, topY, paneW, paneH);
       }
       if (yf.sem_tag_grid) {
@@ -2487,8 +2591,32 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const imp = yf.imprint_state || rm.imprint_state || {};
         const col = yf.collision_state || rm.collision_state || {};
         const dfd = yf.dfd_state || yf.dfd_2step || {};
-        const m3 = rm.n_unresolved_map3 || 0;
+        const m3 = rm.n_obstacle_map3_cells !== undefined ? rm.n_obstacle_map3_cells : (rm.n_unresolved_map3 || 0);
         ptLbl.textContent = `Mode: ${imp.mode || 'FOLLOWING_MOTHER_TAG'} | MotherBound: ${!!imp.mother_associated} | Map3: ${col.status || 'CLEAR'}(${m3}) | DfD: ${dfd.active ? dfd.doubt_reason : 'Standby'}`;
+        const btnDfd = document.getElementById('btn-trigger-dfd');
+        if (btnDfd) {
+          if (dfd.active) {
+            btnDfd.classList.add('active');
+            btnDfd.style.background = '#0369a1';
+            btnDfd.textContent = `🔍 2-Step DfD: ON (${dfd.doubt_reason})`;
+          } else {
+            btnDfd.classList.remove('active');
+            btnDfd.style.background = '#1e293b';
+            btnDfd.textContent = '🔍 2-Step Lens Focus DfD (Key V)';
+          }
+        }
+        const btnBump = document.getElementById('btn-bump-map3');
+        if (btnBump) {
+          if (col.active_reflex || m3 > 0) {
+            btnBump.classList.add('active');
+            btnBump.style.background = '#86198f';
+            btnBump.textContent = `💥 Map 3 Active: ${col.status} (${m3} cells)`;
+          } else {
+            btnBump.classList.remove('active');
+            btnBump.style.background = '#1e293b';
+            btnBump.textContent = '💥 Bump Body → Map 3 (Key B)';
+          }
+        }
       }
       const rlLbl = document.getElementById('lbl-active-rl-skill');
       if (rlLbl && kf.active_rl_skill) {
@@ -2825,6 +2953,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       } catch (e) {
         // Offline replay jump to the keyframe demonstrating this Step!
         if (cmd === 'bump_map3') onScrubKf(6);
+        else if (cmd === 'trigger_dfd') onScrubKf(10);
         else if (cmd === 'look_up_no_pose') onScrubKf(14);
         else if (cmd === 'look_up_hug') onScrubKf(17);
         else if (cmd === 'cut_it_out') onScrubKf(21);
@@ -2859,6 +2988,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         togglePatrolMode();
       } else if (k === 'h') {
         toggleHeadScan();
+      } else if (k === 'v') {
+        triggerPartyCommand('trigger_dfd');
       } else if (k === 'b') {
         triggerPartyCommand('bump_map3');
       } else if (k === 'u') {
@@ -2933,9 +3064,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           updateHeaderBadges();
           if (liveFollow) {
             curKf = BENCH.keyframes.length - 1;
-            const lastImg = cleanImgs[curKf];
-            if (lastImg && !lastImg.complete) {
-              lastImg.onload = () => renderAll();
+            const lastClean = cleanImgs[curKf];
+            const lastRs = rsImgs[curKf];
+            if (lastClean && !lastClean.complete) {
+              lastClean.onload = () => renderAll();
+            }
+            if (lastRs && !lastRs.complete) {
+              lastRs.onload = () => renderAll();
             }
             renderAll();
           } else {
@@ -3229,6 +3364,8 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                 teleop_state["patrol"] = not teleop_state["patrol"]
             elif keycode in (ord("F"), ord("f")):
                 teleop_state["follow_ankle"] = not teleop_state["follow_ankle"]
+            elif keycode in (ord("V"), ord("v")):  # V: Step 2 Manual 2-Step Thin-Lens Focus/Defocus Depth Sweep
+                teleop_state["party_cmd"] = "trigger_dfd"
             elif keycode in (ord("B"), ord("b")):  # B: Step 1 Bump Body -> Map 3 Reflex
                 teleop_state["party_cmd"] = "bump_map3"
             elif keycode in (ord("U"), ord("u")):  # U: Step 4 Whistle "look up" + Hugging Pose -> Imprint
@@ -3241,20 +3378,17 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                 teleop_state["follow_ankle"] = True
 
     renderer = mujoco.Renderer(bridge.model, height=240, width=320)
+    head_self_geom_ids = _get_head_self_geom_ids(bridge.model)
     gx0, gy0, gz0 = float(bridge.data.qpos[0]), float(bridge.data.qpos[1]), float(bridge.data.qpos[2])
     gw0, gqx0, gqy0, gqz0 = bridge.data.qpos[3:7]
     gyaw0 = math.atan2(2.0 * (gw0 * gqz0 + gqx0 * gqy0), 1.0 - 2.0 * (gqy0 * gqy0 + gqz0 * gqz0))
     hyaw0 = math.radians(float(bridge.angles_deg[12]))
     npitch0 = math.radians(float(bridge.angles_deg[10]))
     cam_yaw0 = wrap_angle(gyaw0 + hyaw0)
-    renderer.update_scene(bridge.data, camera="head_camera")
-    rgb_320_0 = renderer.render().copy()
+    rgb_320_0 = _render_head_camera_unoccluded(renderer, bridge.model, bridge.data, head_self_geom_ids, depth=False)
     rgb0 = rgb_320_0[::2, ::2].copy()
-    renderer.enable_depth_rendering()
-    renderer.update_scene(bridge.data, camera="head_camera")
-    depth_320_0 = renderer.render().copy()
+    depth_320_0 = _render_head_camera_unoccluded(renderer, bridge.model, bridge.data, head_self_geom_ids, depth=True)
     depth0 = depth_320_0[::2, ::2].copy()
-    renderer.disable_depth_rendering()
     try:
         import glfw
         glfw.default_window_hints()
@@ -3406,6 +3540,8 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
             active_zoo_spec = POLICY_ZOO.get("xgoduck_walk")
             zoo_skill_start_t: float = 0.0
             zoo_getup_pending: bool = False
+            dfd_manual_until: float = 0.0
+            last_auto_bump_t: float = -10.0
 
             while viewer.is_running():
                 t0 = time.perf_counter()
@@ -3447,7 +3583,12 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                     cur_px = gp_pose.x + float(dp_fk_world_accum[0])
                     cur_py = gp_pose.y + float(dp_fk_world_accum[1])
                     cur_pyaw = wrap_angle(gp_pose.theta + imu_dtheta_accum)
-                    if party_cmd == "bump_map3":
+                    if party_cmd == "trigger_dfd":
+                        if t_sim < dfd_manual_until:
+                            dfd_manual_until = 0.0
+                        else:
+                            dfd_manual_until = t_sim + 6.0
+                    elif party_cmd == "bump_map3":
                         ring_map.detect_and_handle_body_collision(
                             duck_xy=(cur_px, cur_py),
                             duck_yaw_rad=cur_pyaw,
@@ -3458,6 +3599,16 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                             pitch_rad=0.0,
                             contact_height_m=0.11,
                         )
+                        goal_bump_xy = (ankle_x, ankle_y) if follow_ankle else ((wp_x, wp_y) if wp_active else (0.85, 0.0))
+                        bump_plan = ring_map.build_world_mesh_and_plan(
+                            duck_xy=(cur_px, cur_py),
+                            goal_xy=goal_bump_xy,
+                            cam_xpos=bridge.data.cam_xpos[0].copy(),
+                            cam_xmat=bridge.data.cam_xmat[0].reshape(3, 3).copy(),
+                            fx_160=fx0,
+                            fy_160=fy0,
+                        )
+                        latest_planned_path_xyz = list(bump_plan.get("planned_path_xyz", []))
                     elif party_cmd == "look_up_hug":
                         ring_map.trigger_look_up(pose_sim_mode="HUGGING")
                     elif party_cmd == "look_up_no_pose":
@@ -3685,8 +3836,7 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
 
                 if tick >= 20 and tick % 10 == 0 and len(sub_cam_yaws) >= 2:
                     with viewer.lock():
-                        renderer.update_scene(bridge.data, camera="head_camera")
-                        last_rgb_320 = renderer.render().copy()
+                        last_rgb_320 = _render_head_camera_unoccluded(renderer, bridge.model, bridge.data, head_self_geom_ids, depth=False)
                         sub_frames_rgb.append(last_rgb_320[::2, ::2].copy())
                     live_kf_seq += 1
                     kf_idx = live_kf_seq
@@ -3708,10 +3858,7 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                     cam_yaw_rate = 0.65 * inst_neck_rate + 0.35 * inst_body_rate
 
                     with viewer.lock():
-                        renderer.enable_depth_rendering()
-                        renderer.update_scene(bridge.data, camera="head_camera")
-                        depth_320_live = renderer.render().copy()
-                        renderer.disable_depth_rendering()
+                        depth_320_live = _render_head_camera_unoccluded(renderer, bridge.model, bridge.data, head_self_geom_ids, depth=True)
                     depth_img = depth_320_live[::2, ::2].copy()
                     cam_xpos = bridge.data.cam_xpos[0].copy()
                     cam_xmat = bridge.data.cam_xmat[0].reshape(3, 3).copy()
@@ -3813,6 +3960,28 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
 
                     gpitch_live = math.asin(max(-1.0, min(1.0, 2.0 * (gw * gqy - gqz * gqx))))
                     ring_map.update_kalman_points([(0.52, 0.12, 0.14, 1e-4)])
+                    # Also detect physical MuJoCo obstacle collisions when walking into an arena bollard/pillar!
+                    if (
+                        not ring_map.collision_state.get("active_reflex", False)
+                        and (t_now - last_auto_bump_t) > 4.0
+                        and vx_cmd > 0.14
+                        and (fk_dist / dt_kf) < 0.06
+                    ):
+                        for obs_x, obs_y in ((0.52, 0.12), (0.85, 0.55), (0.90, -0.55), (0.05, 0.80), (0.05, -0.80)):
+                            if math.hypot(gp_pose.x - obs_x, gp_pose.y - obs_y) <= 0.22:
+                                ring_map.detect_and_handle_body_collision(
+                                    duck_xy=(gp_pose.x, gp_pose.y),
+                                    duck_yaw_rad=gp_pose.theta,
+                                    cmd_vx_vy=(vx_cmd, vy_cmd),
+                                    meas_vx_vy=(fk_dx_body / dt_kf, fk_dy_body / dt_kf),
+                                    horiz_accel_body_xy=(-3.6, 0.0),
+                                    roll_rad=groll,
+                                    pitch_rad=gpitch_live,
+                                    contact_height_m=0.12,
+                                    forced_bump_xy=(obs_x, obs_y),
+                                )
+                                last_auto_bump_t = t_now
+                                break
                     goal_xy_live = (ankle_x, ankle_y) if follow_ankle else ((wp_x, wp_y) if wp_active else (0.85, 0.0))
                     yolo26_flame_live = run_yolo26_flame_step(
                         model=yolo26_mt,
@@ -3834,6 +4003,7 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                         dt_s=dt_kf,
                         render_windows=sep_windows.enabled,
                         use_ankle_goal=(not (wp_active and not follow_ankle)),
+                        force_dfd_doubt=(t_now < dfd_manual_until),
                         stranger_world_xyz=(0.68, 0.24, 0.22),
                     )
                     latest_planned_path_xyz = list(
