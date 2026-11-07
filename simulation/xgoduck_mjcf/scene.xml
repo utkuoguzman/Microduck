@@ -25,12 +25,14 @@
         <!-- 0: ArUco_Dock_0 at (0.85, 0.55) -->
         <body name="lm_0_ArUco_Dock_0" pos="0.85 0.55 0">
             <geom name="landmark_0_post" type="cylinder" size="0.045 0.14" pos="0 0 0.14" rgba="0.15 0.75 0.95 1" />
+            <geom name="landmark_0_band" type="box" size="0.052 0.052 0.025" pos="0 0 0.14" rgba="0.98 0.98 0.98 1" />
             <geom name="landmark_0_cap" type="box" size="0.055 0.055 0.045" pos="0 0 0.30" rgba="0.98 0.75 0.15 1" />
         </body>
 
         <!-- 1: ArUco_Gate_1 at (0.90, -0.55) -->
         <body name="lm_1_ArUco_Gate_1" pos="0.90 -0.55 0">
             <geom name="landmark_1_post" type="cylinder" size="0.045 0.14" pos="0 0 0.14" rgba="0.20 0.85 0.45 1" />
+            <geom name="landmark_1_band" type="box" size="0.052 0.052 0.025" pos="0 0 0.14" rgba="0.98 0.98 0.98 1" />
             <geom name="landmark_1_cap" type="box" size="0.055 0.055 0.045" pos="0 0 0.30" rgba="0.98 0.75 0.15 1" />
         </body>
 
@@ -69,6 +71,43 @@
         <body name="lm_7_Rear_Beacon" pos="-1.30 0.00 0">
             <geom name="landmark_7_post" type="cylinder" size="0.05 0.17" pos="0 0 0.17" rgba="0.92 0.28 0.65 1" />
             <geom name="landmark_7_cap" type="sphere" size="0.065" pos="0 0 0.37" rgba="0.98 0.85 0.25 1" />
+        </body>
+
+        <!-- 8: University Campus / Convention Ramp & Stage (Flush up-ramp + 3.2cm flat stage + down-ramp) -->
+        <body name="campus_ramp_zone" pos="0.58 -0.32 0">
+            <geom name="campus_ramp_up" type="box" size="0.22 0.16 0.008" pos="-0.20 0 0.008" euler="0 -0.075 0" rgba="0.22 0.65 0.88 1" friction="1.2 0.005 0.0001" />
+            <geom name="campus_stage_top" type="box" size="0.14 0.16 0.016" pos="0.14 0 0.016" rgba="0.18 0.55 0.78 1" friction="1.2 0.005 0.0001" />
+            <geom name="campus_ramp_down" type="box" size="0.22 0.16 0.008" pos="0.48 0 0.008" euler="0 0.075 0" rgba="0.22 0.65 0.88 1" friction="1.2 0.005 0.0001" />
+        </body>
+
+        <!-- 9: Home / Campus Traversable 2-Tier Small Steps (1.2cm & 2.2cm w/ flush beveled lips) + Low Obstacle Box (9.6cm) -->
+        <body name="campus_uneven_zone" pos="0.46 0.28 0">
+            <geom name="small_step_bevel_in" type="box" size="0.075 0.16 0.006" pos="-0.25 0 0.000" euler="0 -0.085 0" rgba="0.82 0.62 0.18 1" friction="1.2 0.005 0.0001" />
+            <geom name="small_step_1" type="box" size="0.18 0.16 0.006" pos="0.0 0 0.006" rgba="0.85 0.65 0.20 1" friction="1.2 0.005 0.0001" />
+            <geom name="small_step_2_bevel" type="box" size="0.06 0.15 0.006" pos="-0.125 0 0.011" euler="0 -0.085 0" rgba="0.90 0.70 0.22 1" friction="1.2 0.005 0.0001" />
+            <geom name="small_step_2" type="box" size="0.07 0.15 0.011" pos="0.0 0 0.011" rgba="0.92 0.72 0.24 1" friction="1.2 0.005 0.0001" />
+            <geom name="small_step_2_bevel_out" type="box" size="0.06 0.15 0.006" pos="0.125 0 0.011" euler="0 0.085 0" rgba="0.90 0.70 0.22 1" friction="1.2 0.005 0.0001" />
+            <geom name="small_step_bevel_out" type="box" size="0.075 0.16 0.006" pos="0.25 0 0.000" euler="0 0.085 0" rgba="0.82 0.62 0.18 1" friction="1.2 0.005 0.0001" />
+            <geom name="low_obstacle_box" type="box" size="0.08 0.08 0.048" pos="0.34 0.24 0.048" rgba="0.32 0.45 0.68 1" />
+        </body>
+
+        <!-- 9b: Mid-Field Static Occlusion Bollard at (0.52, 0.12) (Occludes the Human Ankle Tag when the human steps behind it) -->
+        <body name="lm_8_Occlusion_Bollard" pos="0.52 0.12 0">
+            <geom name="occlusion_bollard_post" type="cylinder" size="0.044 0.12" pos="0 0 0.12" rgba="0.32 0.45 0.68 1" />
+            <geom name="occlusion_bollard_cap" type="cylinder" size="0.048 0.018" pos="0 0 0.24" rgba="0.85 0.35 0.28 1" />
+        </body>
+
+        <!-- 10: Dynamic Moving Human Lower-Limb Target + 3D Fiducial Ankle Tag (Mocap Body for 2.5D Ankle Tag & Occlusion Tracking) -->
+        <body name="dynamic_human_walker" mocap="true" pos="0.74 -0.06 0">
+            <geom name="dyn_leg_left" type="capsule" size="0.032 0.13" pos="0 0.045 0.15" rgba="0.98 0.28 0.12 1" contype="0" conaffinity="0" />
+            <geom name="dyn_leg_right" type="capsule" size="0.032 0.13" pos="0 -0.045 0.15" rgba="0.98 0.28 0.12 1" contype="0" conaffinity="0" />
+            <!-- High-Contrast Fiducial Ankle Tag strapped to the Human Ankle at z = 0.085 m -->
+            <geom name="ankle_tag_collar_r" type="cylinder" size="0.040 0.026" pos="0 -0.045 0.085" rgba="0.04 0.98 0.22 1" contype="0" conaffinity="0" />
+            <geom name="ankle_tag_collar_l" type="cylinder" size="0.040 0.026" pos="0 0.045 0.085" rgba="0.04 0.98 0.22 1" contype="0" conaffinity="0" />
+            <geom name="ankle_tag_plate_w" type="box" size="0.043 0.026 0.020" pos="-0.005 -0.045 0.085" rgba="0.98 0.98 0.98 1" contype="0" conaffinity="0" />
+            <geom name="ankle_tag_plate_b" type="box" size="0.045 0.014 0.012" pos="-0.007 -0.045 0.085" rgba="0.04 0.98 0.22 1" contype="0" conaffinity="0" />
+            <geom name="dyn_shoe_left" type="box" size="0.048 0.028 0.022" pos="0.015 0.045 0.022" rgba="0.98 0.88 0.15 1" contype="0" conaffinity="0" />
+            <geom name="dyn_shoe_right" type="box" size="0.048 0.028 0.022" pos="0.015 -0.045 0.022" rgba="0.98 0.88 0.15 1" contype="0" conaffinity="0" />
         </body>
     </worldbody>
     <keyframe>

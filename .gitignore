@@ -9,7 +9,7 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .uv_cache/
-
+3d_models/My_Design/
 # IDE & OS files
 .vscode/
 .idea/

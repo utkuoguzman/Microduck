@@ -1,0 +1,38 @@
+# ==============================================================================================
+# YOLO26-Microduck Multi-Task Architecture (Strategy A + Strategy B: Depth + Binary Semantics)
+# Base Checkpoints:
+#   - ml_checkpoints/yolo26n-depth/yolo26n-depth.pt (ultralytics.nn.tasks.DepthModel)
+#   - ml_checkpoints/yolo26n-sem/yolo26n-sem.pt     (ultralytics.nn.tasks.SemanticSegmentationModel)
+#   (Verified: Blocks [0..16] Backbone + FPN Neck are 100% identical across both checkpoints!)
+# Target Hardware : Raspberry Pi Zero W v1.1 (ARM1176JZF-S + VideoCore IV) via NCNN INT8
+# Compute Budget  : ~0.06 GFLOPs (60M MACs) @ 256x192 (16x12 Stride-16 Macroblock Grid = 192 Verts)
+# ==============================================================================================
+
+nc: 2 # Reduced semantic output tags: {0: 'static_object', 1: 'dynamic_object'}
+names:
+  0: static_object   # Merged from yolo26n-sem classes [0..10] (floor/ramp/wall/pillar)
+  1: dynamic_object  # Merged from yolo26n-sem classes [11..18] (person/rider/moving objects)
+
+scales:
+  micro: [0.50, 0.125, 512]   # C3k2 stage channels -> [8, 16, 32, 64] (~0.06 GFLOPs / 60M MACs)
+  pico:  [0.50, 0.100, 512]   # Ultra-minimal fallback -> [8, 16, 24, 48] (~0.04 GFLOPs)
+  n:     [0.50, 0.250, 1024]  # Teacher checkpoint scale (yolo26n-depth.pt & yolo26n-sem.pt)
+
+scale: micro
+channels: 3
+
+backbone:
+  - [-1, 1, Conv, [64, 3, 2]]            # 0-P1/2  -> 8 ch   (128x96 on 256x192 input)
+  - [-1, 1, Conv, [128, 3, 2]]           # 1-P2/4  -> 16 ch  (64x48)
+  - [-1, 2, C3k2, [256, False, 0.25]]    # 2       -> 32 ch  (64x48)
+  - [-1, 1, Conv, [256, 3, 2]]           # 3-P3/8  -> 32 ch  (32x24)
+  - [-1, 2, C3k2, [512, False, 0.25]]    # 4       -> 64 ch  (32x24)
+  - [-1, 1, Conv, [512, 3, 2]]           # 5-P4/16 -> 64 ch  (16x12 macroblock grid = 192 cells)
+  - [-1, 2, C3k2, [512, False, 0.25]]    # 6       -> 64 ch  (Replaces C2PSA w/ depthwise-separable C3k2)
+
+head:
+  - [4, 1, Conv, [256, 3, 2]]                            # 7: Downsample P3/8 -> P4/16 (32 ch)
+  - [[-1, 6], 1, Concat, [1]]                            # 8: Fuse P3 & P4 features (96 ch)
+  - [-1, 1, C3k2, [512, False, 0.25]]                    # 9: Shared Stride-16 Macroblock Neck (64 ch)
+  - [9, 1, MacroblockLogDepthLUT, [1, 'log_lut_uint8']]  # 10: Head 1 — Log-Depth + 256-Byte LUT [B, 1, 12, 16]
+  - [9, 1, SemanticSegmentBinary, [2]]                   # 11: Head 2 — Binary Static/Dynamic Semantics [B, 2, 12, 16]

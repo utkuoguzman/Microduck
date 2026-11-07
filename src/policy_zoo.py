@@ -665,6 +665,28 @@ class NeedleZooBrain:
         cleaned = user_text.strip()
         lower = cleaned.lower()
 
+        # Step 4 & Step 6 Party-Trick Voice Intents via Cactus Whistle ("look up" / "cut it out")
+        if any(kw in lower for kw in ("cut it out", "cut that out", "come back to mother", "back to mother", "return to mother")):
+            return {
+                "accepted": True,
+                "action_type": "cut_it_out_mother",
+                "skill_id": "xgoduck_walk",
+                "spec": POLICY_ZOO["xgoduck_walk"],
+                "needle_raw": "whistle_party_trick(intent='CUT_IT_OUT')",
+                "ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                "message": "Whistle S2T + Needle 3 `cut_it_out()` -> Breaking stranger imprint! Scanning w/ yolo26n-seg for Original Mother & Ankle Tag!",
+            }
+        if any(kw in lower for kw in ("look up", "look at me", "look here")):
+            return {
+                "accepted": True,
+                "action_type": "look_up_imprint",
+                "skill_id": "xgoduck_walk",
+                "spec": POLICY_ZOO["xgoduck_walk"],
+                "needle_raw": "whistle_party_trick(intent='LOOK_UP')",
+                "ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                "message": "Whistle S2T + Needle 3 `look_up()` -> Pitching camera up (-0.45 rad) & running yolo26n-pose for Hugging key pose!",
+            }
+
         # Direct bypass prefix `zoo:<skill_id>` for UI buttons / automated tests
         if lower.startswith("zoo:"):
             spec = match_zoo_skill_from_text(lower)
@@ -831,3 +853,12 @@ class NeedleZooBrain:
             "ms": round((time.perf_counter() - t0) * 1000.0, 1),
             "message": f"Needle 3 -> RL Policy [{spec.skill_id}]: {spec.title}",
         }
+
+
+if __name__ == "__main__":
+    brain = NeedleZooBrain()
+    r_lookup = brain.interpret("look up")
+    assert r_lookup["accepted"] and r_lookup["action_type"] == "look_up_imprint", r_lookup
+    r_cut = brain.interpret("cut it out")
+    assert r_cut["accepted"] and r_cut["action_type"] == "cut_it_out_mother", r_cut
+    print(f"[NeedleZooBrain Self-Test] 'look up' -> {r_lookup['action_type']} | 'cut it out' -> {r_cut['action_type']} OK.")

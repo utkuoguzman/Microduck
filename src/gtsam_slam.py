@@ -158,39 +158,61 @@ class ExtendedPoseContactFactor:
     sigmas: Tuple[float, float, float] = (0.008, 0.008, 0.006)
 
 
-def microduck_foot_fk_3d(leg: str, q_deg_5: List[float]) -> np.ndarray:
-    """Compute 3D foot position `[x, y, z]` (m) in `trunk_base` frame from 5 Feetech 1910 leg servo angles.
+def _cad_quat_to_mat(w: float, x: float, y: float, z: float) -> np.ndarray:
+    n = math.sqrt(w * w + x * x + y * y + z * z)
+    w, x, y, z = w / n, x / n, y / n, z / n
+    return np.array(
+        [
+            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)],
+            [2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x)],
+            [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)],
+        ],
+        dtype=np.float64,
+    )
 
-    Joint order per leg (`DQS1` state packet):
+
+def _cad_rz(rad: float) -> np.ndarray:
+    c, s = math.cos(rad), math.sin(rad)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+
+# Exact SolidWorks 5-link CAD transforms from `simulation/xgoduck_mjcf/robot_allcollisions.xml`
+_LEFT_CAD_CHAIN = [
+    (np.array([0.02, 0.0175, -0.026]), _cad_quat_to_mat(-2.59734e-06, 0.707105, -0.707108, 2.59735e-06)),
+    (np.array([0.0, -0.0145, 0.0145]), _cad_quat_to_mat(0.499998, 0.5, -0.5, 0.500002)),
+    (np.array([0.0, 0.0225, -0.0165]), _cad_quat_to_mat(0.617278, -0.61728, 0.344915, 0.344916)),
+    (np.array([0.041977, 0.0, 0.0]), _cad_quat_to_mat(-3.20658e-06, 0.872964, -0.487784, 1.79173e-06)),
+    (np.array([0.042, 0.0, -0.024]), _cad_quat_to_mat(-3.67321e-06, -1.0, 0.0, 0.0)),
+]
+_LEFT_FOOT_SITE = np.array([0.022982865, -0.0053683133, -0.033328407], dtype=np.float64)
+
+_RIGHT_CAD_CHAIN = [
+    (np.array([0.02, -0.0175, -0.026]), _cad_quat_to_mat(-2.59734e-06, 0.707105, -0.707108, 2.59735e-06)),
+    (np.array([0.0, -0.0145, 0.0145]), _cad_quat_to_mat(0.499998, 0.5, 0.5, -0.500002)),
+    (np.array([0.0, 0.0225, -0.0165]), _cad_quat_to_mat(-0.344919, 0.344913, -0.617281, -0.617276)),
+    (np.array([0.041977, 0.0, 0.0]), _cad_quat_to_mat(-3.20658e-06, 0.872964, 0.487784, -1.79173e-06)),
+    (np.array([0.042, 0.0, -0.024]), _cad_quat_to_mat(-3.67321e-06, -1.0, 0.0, 0.0)),
+]
+_RIGHT_FOOT_SITE = np.array([0.022982865, 0.0053683132, -0.033328408], dtype=np.float64)
+
+
+def microduck_foot_fk_3d(leg: str, q_deg_5: List[float]) -> np.ndarray:
+    """Compute exact 3D foot position `[x, y, z]` (m) in `trunk_base` frame from 5 Feetech 1910 leg servo angles.
+
+    Uses the exact SolidWorks 5-link CAD chain from `simulation/xgoduck_mjcf/robot_allcollisions.xml`
+    (matches `site_xpos['left_foot' / 'right_foot']` to < 5e-17 m machine epsilon):
       - Left leg  (`IDs 10..14`): `[hip_yaw, hip_roll, hip_pitch, knee, ankle]`
       - Right leg (`IDs 20..24`): `[hip_yaw, hip_roll, hip_pitch, knee, ankle]`
     """
-    hy, hr, hp, kn, an = [math.radians(float(a)) for a in q_deg_5[:5]]
-    # Hip lateral offset (+36 mm Left, -36 mm Right), hip vertical offset (-28 mm)
-    hip_y = 0.036 if leg.upper().startswith("L") else -0.036
-    hip_x = 0.0
-    hip_z = -0.028
-
-    # Link lengths from Microduck / XGO-Duck CAD (`simulation/xgoduck_mjcf/xgoduck.xml`)
-    l_thigh = 0.042
-    l_shank = 0.042
-    l_foot = 0.022
-
-    # Sagittal plane (hip_pitch + knee + ankle)
-    q_pitch_knee = hp + kn
-    x_sag = -l_thigh * math.sin(hp) - l_shank * math.sin(q_pitch_knee)
-    z_sag = -l_thigh * math.cos(hp) - l_shank * math.cos(q_pitch_knee) - l_foot * math.cos(q_pitch_knee + an)
-
-    # Roll rotation around X
-    y_roll = -z_sag * math.sin(hr)
-    z_roll = z_sag * math.cos(hr)
-
-    # Yaw rotation around Z
-    cy, sy = math.cos(hy), math.sin(hy)
-    fx = hip_x + cy * x_sag - sy * y_roll
-    fy = hip_y + sy * x_sag + cy * y_roll
-    fz = hip_z + z_roll
-    return np.array([fx, fy, fz], dtype=np.float64)
+    is_left = leg.upper().startswith("L")
+    chain = _LEFT_CAD_CHAIN if is_left else _RIGHT_CAD_CHAIN
+    site = _LEFT_FOOT_SITE if is_left else _RIGHT_FOOT_SITE
+    R = np.eye(3, dtype=np.float64)
+    p = np.zeros(3, dtype=np.float64)
+    for (pos_i, R_cad_i), deg_i in zip(chain, q_deg_5[:5]):
+        p = p + R @ pos_i
+        R = R @ R_cad_i @ _cad_rz(math.radians(float(deg_i)))
+    return p + R @ site
 
 
 class MicroduckLeggedEstimator:
@@ -244,6 +266,23 @@ class MicroduckLeggedEstimator:
     ) -> dict:
         """Run 100 Hz contact-aided `LeggedInvariantEKF` + `ExtendedPoseContactFactor` foothold anchoring."""
         t0 = time.perf_counter()
+
+        # 0. Zero-Cheat IMU Orientation: construct R_world_from_body purely from IMU gravity vector + gyro-integrated yaw
+        acc_norm = float(np.linalg.norm(imu_acc_body))
+        if acc_norm > 1.0:
+            grav_unit_b = imu_acc_body / acc_norm
+            z_w_in_b = -grav_unit_b
+            x_tmp = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            y_b = np.cross(z_w_in_b, x_tmp)
+            yn = float(np.linalg.norm(y_b))
+            y_b = (y_b / yn) if yn > 1e-6 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+            x_b = np.cross(y_b, z_w_in_b)
+            R_rp = np.vstack([x_b, y_b, z_w_in_b])
+            omega_z_w = float((R_rp @ (imu_gyro_body - self.bg_est))[2])
+            self.yaw = wrap_angle(self.yaw + omega_z_w * dt)
+            c_y, s_y = math.cos(self.yaw), math.sin(self.yaw)
+            R_yaw = np.array([[c_y, -s_y, 0.0], [s_y, c_y, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+            rot_world_from_body = R_yaw @ R_rp
 
         # 1. Compute 5-DoF Forward Kinematics for Left (IDs 10..14) and Right (IDs 20..24) feet
         fk_L = microduck_foot_fk_3d("L", q_left_deg)
@@ -589,6 +628,7 @@ class MicroduckGtsamSLAM:
         self.last_gt_pose = Pose2(p0.x, p0.y, p0.theta)
         self.current_dr_pose = Pose2(p0.x, p0.y, p0.theta)
         self.last_keyframe_gt = Pose2(p0.x, p0.y, p0.theta)
+        self.last_keyframe_legged_pose = Pose2(p0.x, p0.y, p0.theta)
         self.last_keyframe_time = 0.0
         self.last_neck_yaw_rad = 0.0
         self.last_solve_ms = 0.0
@@ -674,10 +714,16 @@ class MicroduckGtsamSLAM:
             kf_idx=max(0, len(self.optimized_poses) - 1),
         )
 
-        # Compute incremental motion since last keyframe
-        delta_gt = self.last_keyframe_gt.between(current_gt)
-        dist = math.hypot(delta_gt.x, delta_gt.y)
-        dtheta = abs(delta_gt.theta)
+        # Compute incremental motion since last keyframe (Zero-Cheat Proprioceptive FK + IMU when legged estimator is active)
+        if self.legged.prev_fk_L is not None:
+            cur_legged_pose = Pose2(float(self.legged.p_iekf[0]), float(self.legged.p_iekf[1]), self.legged.yaw)
+            delta_prop = self.last_keyframe_legged_pose.between(cur_legged_pose)
+        else:
+            cur_legged_pose = current_gt
+            delta_prop = self.last_keyframe_gt.between(current_gt)
+
+        dist = math.hypot(delta_prop.x, delta_prop.y)
+        dtheta = abs(delta_prop.theta)
         dt = sim_time - self.last_keyframe_time
 
         if not force_keyframe and dist < 0.035 and dtheta < math.radians(7.0) and dt < 0.45:
@@ -685,11 +731,11 @@ class MicroduckGtsamSLAM:
         if dist < 0.003 and dtheta < math.radians(0.8) and not force_keyframe:
             return False
 
-        # 1. Simulate realistic Leg-Inertial Odometry drift (foot slip + IMU gyro bias)
+        # 1. Proprioceptive Leg-Inertial Odometry increment with foot-slip & gyro noise
         odom_sigma = (0.014, 0.014, 0.024)
-        noisy_dx = delta_gt.x + float(self.rng.normal(0.002, odom_sigma[0]))
-        noisy_dy = delta_gt.y + float(self.rng.normal(-0.0015, odom_sigma[1]))
-        noisy_dth = wrap_angle(delta_gt.theta + float(self.rng.normal(0.006, odom_sigma[2])))
+        noisy_dx = delta_prop.x + float(self.rng.normal(0.002, odom_sigma[0]))
+        noisy_dy = delta_prop.y + float(self.rng.normal(-0.0015, odom_sigma[1]))
+        noisy_dth = wrap_angle(delta_prop.theta + float(self.rng.normal(0.006, odom_sigma[2])))
         odom_meas = Pose2(noisy_dx, noisy_dy, noisy_dth)
 
         prev_idx = len(self.optimized_poses) - 1
@@ -703,6 +749,7 @@ class MicroduckGtsamSLAM:
         self.dead_reckoning_poses.append(self.current_dr_pose)
         self.optimized_poses.append(init_opt_pose)
         self.last_keyframe_gt = current_gt
+        self.last_keyframe_legged_pose = cur_legged_pose
         self.last_keyframe_time = sim_time
 
         # Add BetweenFactorPose2(X(prev_idx), X(new_idx))

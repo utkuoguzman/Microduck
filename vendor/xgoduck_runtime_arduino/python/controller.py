@@ -495,7 +495,7 @@ class Controller:
             if any(not math.isfinite(v) or abs(v)>limit for v,limit in zip(seq,limits)):
                 raise ValueError('command exceeds bounds')
             return seq
-        t = values(twist, [.4,.3,1.0]) if twist is not None else None
+        t = values(twist, [.45,.35,1.45]) if twist is not None else None
         h = values(head, [1.0]*4) if head is not None else None
         m = None
         if mouth is not None:
@@ -505,8 +505,8 @@ class Controller:
         with self.lock:
             if self.mode in EXCLUSIVE_MODES:
                 raise ValueError('motion commands disabled in calibrate/servo_debug')
-            if t is not None and not self.roller_mode and not -.18 <= t[0] <= .2:
-                raise ValueError('walking vx must be between -0.18 and 0.2')
+            if t is not None and not self.roller_mode and not -.26 <= t[0] <= .38:
+                raise ValueError('walking vx must be between -0.26 and 0.38')
             if t is not None and not self.pick_active and self.sitstand_phase == 'idle' and not self.kick_until: self.twist = t
             if h is not None and not self.pick_active and not self.kick_until: self.head = h
             if m is not None and not self.pick_active and not self.kick_until: self.mouth = m

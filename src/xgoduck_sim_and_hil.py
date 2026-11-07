@@ -126,14 +126,30 @@ class DualBackendPolicy:
     """Drop-in replacement for xgoduck_runtime_arduino Policy supporting Pure-NumPy (.npz) and ONNX."""
 
     USE_NUMPY_BACKEND: bool = True
+    _latest_vol_head_rad: List[float] = [0.0, 0.0, 0.0, 0.0]
+    _latest_twist: List[float] = [0.0, 0.0, 0.0]
+    _latest_policy_file: str = ""
 
     def __init__(self):
-        self.action_scale = ACTION_SCALE
-        self.action_alpha = ACTION_ALPHA
-        self.action_alpha_head = ACTION_ALPHA_HEAD
+        self.action_scale = 1.28
+        self.action_alpha = 0.15
+        self.action_alpha_head = 0.28
+        self.anxious_mode = False
         self.override_twist_fn: Optional[Callable[[], tuple[float, float, float]]] = None
         self.override_head_fn: Optional[Callable[[], list[float]]] = None
         self.unload()
+
+    def set_anxious_mode(self, anxious: bool) -> None:
+        """Toggle high-urgency Anxious Occlusion Sprint gait parameters."""
+        self.anxious_mode = bool(anxious)
+        if self.anxious_mode:
+            self.action_scale = 1.35
+            self.action_alpha = 0.12
+            self.action_alpha_head = 0.36
+        else:
+            self.action_scale = 1.28
+            self.action_alpha = 0.15
+            self.action_alpha_head = 0.28
 
     @property
     def loaded(self):
@@ -232,6 +248,9 @@ class DualBackendPolicy:
             head = self.override_head_fn()
         twist = np.zeros(3, dtype=np.float32) if cmd is None else np.asarray(cmd, dtype=np.float32)
         head_cmd = np.zeros(4, dtype=np.float32) if head is None else np.asarray(head, dtype=np.float32)
+        DualBackendPolicy._latest_vol_head_rad = [float(v) for v in head_cmd[:4]]
+        DualBackendPolicy._latest_twist = [float(v) for v in twist[:3]]
+        DualBackendPolicy._latest_policy_file = str(getattr(self, "file", ""))
         obs = make_obs(st, self.prev_action, twist, head_cmd, out=self._obs, home_deg=self.home_deg)
         if not np.isfinite(obs).all():
             raise ValueError("observation contains NaN or Inf")
@@ -271,8 +290,13 @@ class DualBackendPolicy:
         self._act_filt = np.zeros(ACTION_DIM, dtype=np.float32)
 
     def action_to_deg(self, action):
+        act_arr = np.asarray(action, dtype=np.float32).copy()
+        # Keep head joints (indices 5..8) at unit scale (1.0) during walking so leg stride boost (1.28x/1.35x)
+        # never over-amplifies stepping head oscillation
+        if str(getattr(self, "file", "")).startswith("xgoduck_walk") and self.action_scale > 1.0:
+            act_arr[5:9] /= float(self.action_scale)
         return deg_from_action(
-            np.asarray(action, dtype=np.float32), home_deg=self.home_deg, action_scale=self.action_scale
+            act_arr, home_deg=self.home_deg, action_scale=self.action_scale
         )
 
 
@@ -344,20 +368,27 @@ def build_xgoduck_mujoco_model(xml_path: Path | None = None) -> tuple[mujoco.MjM
     # Load Feetech 1910 (HD-1910M) BAM actuator model first so we can configure MjSpec motor actuators
     hls1910_json = XGODUCK_ROBOT_DIR / "params" / "1910_m6.json"
     bam_model = bam_load_model(str(hls1910_json))
-    bam_model.actuator.kp = 5.0
-    bam_model.actuator.vin = 7.8
+    bam_model.actuator.kp = 6.8
+    bam_model.actuator.vin = 8.2
     kt = bam_model.kt.value
     R = bam_model.R.value
     armature = bam_model.actuator.get_extra_inertia()
-    force_limit = 8.0 * kt / R
+    force_limit = 8.4 * kt / R
 
     spec = mujoco.MjSpec.from_file(str(xml_path))
-    # Configure collisions matching xgoduck_constants.py (XGODUCK_COLLISION + get_roulade_spec)
+    # Configure collisions matching xgoduck_constants.py (XGODUCK_COLLISION + get_roulade_spec + uneven steps/ramps)
     for geom in spec.geoms:
         if not geom.name:
             geom.contype = 0
             geom.conaffinity = 0
-        elif geom.name == "floor" or geom.name.startswith("landmark_"):
+        elif (
+            geom.name == "floor"
+            or geom.name.startswith("landmark_")
+            or geom.name.startswith("campus_")
+            or geom.name.startswith("small_step")
+            or geom.name.startswith("occlusion_")
+            or geom.name == "low_obstacle_box"
+        ):
             geom.contype = 1
             geom.conaffinity = 1
         elif geom.name in ("trunk_collision", "head_collision"):
@@ -445,6 +476,15 @@ class MuJoCoXgoDuckBridge:
         self.started_monotonic = time.monotonic()
         self.trunk_body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "trunk_base")
         self.gyro_sensor_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SENSOR, "imu_ang_vel")
+        self.head_stabilizer_enabled = True
+        self.head_stabilizer_stats: Dict[str, float] = {
+            "voluntary_pitch_deg": 0.0,
+            "voluntary_yaw_deg": 0.0,
+            "consequential_roll_deg": 0.0,
+            "consequential_pitch_deg": 0.0,
+            "counter_roll_deg": 0.0,
+            "counter_pitch_deg": 0.0,
+        }
         self.slam = MicroduckGtsamSLAM()
         self.slam.reset(Pose2(float(self.data.qpos[0]), float(self.data.qpos[1]), 0.0))
 
@@ -585,7 +625,72 @@ class MuJoCoXgoDuckBridge:
 
         with self.lock:
             enabled = self.enabled
+            mode_now = self.mode
             targets_deg = list(self.target_deg)
+
+        # 100 Hz Avian Double-Pendulum VOR Head Wobble Estimator & Roll/Pitch Counter-Input:
+        # Separates Voluntary Head Command (vol_np, vol_hp, vol_hy, vol_hr) from Consequential (Stepping-Induced)
+        # Head Wobble (RL lower-neck counterweight swing + trunk stepping roll & pitch), feeding active
+        # counter-rotation inputs into head_pitch (ID 31) and head_roll (ID 33) while preserving CoM balance on neck_pitch (ID 30).
+        if (
+            enabled
+            and mode_now == POLICY
+            and self.head_stabilizer_enabled
+            and DualBackendPolicy._latest_policy_file.startswith("xgoduck_walk")
+        ):
+            grav_pre = -self.data.xmat[self.trunk_body_id].reshape(3, 3)[2, :]
+            if self.gyro_sensor_id >= 0:
+                g_adr_pre = self.model.sensor_adr[self.gyro_sensor_id]
+                gyro_pre = self.data.sensordata[g_adr_pre : g_adr_pre + 3]
+            else:
+                gyro_pre = np.zeros(3)
+            roll_trunk_deg = math.degrees(math.atan2(-float(grav_pre[1]), -float(grav_pre[2])))
+            pitch_trunk_deg = math.degrees(math.atan2(float(grav_pre[0]), -float(grav_pre[2])))
+            wx_dps = math.degrees(float(gyro_pre[0]))
+            wy_dps = math.degrees(float(gyro_pre[1]))
+
+            vol_h = DualBackendPolicy._latest_vol_head_rad
+            vol_np_deg = math.degrees(float(vol_h[0]))
+            vol_hp_deg = math.degrees(float(vol_h[1]))
+            vol_hy_deg = math.degrees(float(vol_h[2]))
+            vol_hr_deg = math.degrees(float(vol_h[3]))
+
+            hy_rad = math.radians(float(self.angles_deg[12]))
+            pitch_in_head = pitch_trunk_deg * math.cos(hy_rad) - roll_trunk_deg * math.sin(hy_rad)
+            wy_in_head = wy_dps * math.cos(hy_rad) - wx_dps * math.sin(hy_rad)
+            roll_in_head = roll_trunk_deg * math.cos(hy_rad) + pitch_trunk_deg * math.sin(hy_rad)
+            wx_in_head = wx_dps * math.cos(hy_rad) + wy_dps * math.sin(hy_rad)
+
+            # Consequential RL stepping swing on lower neck (ID 30) and head yaw (ID 32)
+            rl_np_step = float(targets_deg[10]) - 20.0 - vol_np_deg
+            rl_hy_step = float(targets_deg[12]) - vol_hy_deg
+            neck_target = 20.0 + vol_np_deg + 0.75 * rl_np_step
+
+            # Active counter-pitch on head_pitch (ID 31, idx 11) cancels BOTH lower-neck swing AND trunk stepping pitch!
+            q_neck_now = float(self.angles_deg[10]) - 20.0
+            dq_neck_now = float(self.vels_deg[10])
+            conseq_pitch_wobble = (0.55 * (neck_target - 20.0) + 0.45 * q_neck_now + 0.02 * dq_neck_now) - (
+                pitch_in_head + 0.035 * wy_in_head
+            )
+            head_pitch_counter = conseq_pitch_wobble - (vol_np_deg - vol_hp_deg)
+
+            # Active counter-roll on head_roll (ID 33, idx 13) cancels trunk stepping roll!
+            conseq_roll_wobble = roll_in_head + 0.035 * wx_in_head
+            head_roll_counter = vol_hr_deg + (1.0 / 1.03) * conseq_roll_wobble
+
+            targets_deg[10] = float(np.clip(neck_target, -35.0, 55.0))
+            targets_deg[11] = float(np.clip(20.0 + head_pitch_counter, -45.0, 75.0))
+            targets_deg[12] = float(np.clip(vol_hy_deg + 0.35 * rl_hy_step, -65.0, 65.0))
+            targets_deg[13] = float(np.clip(head_roll_counter, -24.0, 24.0))
+
+            self.head_stabilizer_stats = {
+                "voluntary_pitch_deg": round(vol_np_deg - vol_hp_deg, 2),
+                "voluntary_yaw_deg": round(vol_hy_deg, 2),
+                "consequential_roll_deg": round(-conseq_roll_wobble, 2),
+                "consequential_pitch_deg": round(conseq_pitch_wobble, 2),
+                "counter_roll_deg": round((1.0 / 1.03) * conseq_roll_wobble, 2),
+                "counter_pitch_deg": round(-conseq_pitch_wobble, 2),
+            }
 
         # Convert MOTOR_IDS target degrees -> 14 MJCF actuator radians (POLICY_IDS order)
         for pid_idx, pid in enumerate(POLICY_IDS):
@@ -709,12 +814,21 @@ class MuJoCoXgoDuckBridge:
 
     def respawn_upright(self) -> None:
         with self.lock:
+            saved_x = float(self.data.qpos[0])
+            saved_y = float(self.data.qpos[1])
+            gw, gqx, gqy, gqz = self.data.qpos[3:7]
+            saved_yaw = math.atan2(2.0 * (gw * gqz + gqx * gqy), 1.0 - 2.0 * (gqy * gqy + gqz * gqz))
             stand_key = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_KEY, "STAND")
             if stand_key >= 0:
                 mujoco.mj_resetDataKeyframe(self.model, self.data, stand_key)
+            self.data.qpos[0] = saved_x
+            self.data.qpos[1] = saved_y
+            self.data.qpos[3] = math.cos(saved_yaw * 0.5)
+            self.data.qpos[4] = 0.0
+            self.data.qpos[5] = 0.0
+            self.data.qpos[6] = math.sin(saved_yaw * 0.5)
             mujoco.mj_forward(self.model, self.data)
             self.bam.reset(self.data.qpos)
-            self.slam.reset(Pose2(float(self.data.qpos[0]), float(self.data.qpos[1]), 0.0))
 
     def pose_summary(self) -> dict:
         x, y, z = self.data.qpos[0:3]
@@ -1063,7 +1177,7 @@ def execute_needle_command_on_xgoduck(
                 ctrl.roulade_policy = ctrl._orig_roulade_policy
         args = plan.get("args") or {}
         d = args.get("direction", "left")
-        wz = 0.8 if d == "left" else -0.8
+        wz = 1.35 if d == "left" else -1.35
         ctrl.command(twist=[0.0, 0.0, wz])
         ctrl.active_zoo_skill = "xgoduck_walk"
         ctrl.last_needle_msg = plan["message"]
@@ -1144,18 +1258,25 @@ ZOO_DRAWER_HTML = """
 <div id="zoo-drawer">
   <div class="zoo-hdr">
     <h3>🦆 Needle 3 + Whistle S2T + 30 RL Zoo</h3>
-    <div style="display:flex;gap:8px;align-items:center;">
-      <a href="/schematic" target="_blank" style="background:#334155;color:#38bdf8;text-decoration:none;font-size:11px;font-weight:700;padding:4px 8px;border-radius:6px;border:1px solid #475569;">⚡ EasyEDA Schematic</a>
+    <div style="display:flex;gap:5px;align-items:center;">
+      <a href="/dmvio-inspector" target="_blank" style="background:#334155;color:#f59e0b;text-decoration:none;font-size:11px;font-weight:700;padding:4px 7px;border-radius:6px;border:1px solid #475569;">👁️ DM-VIO vs GP</a>
+      <a href="/gtsam-lab" target="_blank" style="background:#334155;color:#4ade80;text-decoration:none;font-size:11px;font-weight:700;padding:4px 7px;border-radius:6px;border:1px solid #475569;">🧲 GTSAM Lab</a>
+      <a href="/slam-paper" target="_blank" style="background:#334155;color:#c084fc;text-decoration:none;font-size:11px;font-weight:700;padding:4px 7px;border-radius:6px;border:1px solid #475569;">📄 CT-GP Paper</a>
+      <a href="/schematic" target="_blank" style="background:#334155;color:#38bdf8;text-decoration:none;font-size:11px;font-weight:700;padding:4px 7px;border-radius:6px;border:1px solid #475569;">⚡ EasyEDA</a>
       <button onclick="document.getElementById('zoo-drawer').classList.add('hidden')" style="background:none;border:none;color:#94a3b8;cursor:pointer;font-size:16px;">✕</button>
     </div>
   </div>
   <div class="zoo-needle-box">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-size:11px;">
+      <span style="color:#f472b6;font-weight:700;">📱 Option A: Smartphone Web UI Push-To-Talk (Wi-Fi -> Pi Zero W)</span>
+      <span id="vbat-badge" style="color:#4ade80;font-family:monospace;font-weight:700;">🔋 2S1P 18650 VTC6 · 7.85V (84%)</span>
+    </div>
     <div class="zoo-input-row">
-      <input id="zoo-prompt" type="text" placeholder="Type or hold 🎙️ & say 'please do a backflip'..." onkeydown="event.stopPropagation(); if(event.key==='Enter')sendNeedlePrompt()" onkeyup="event.stopPropagation()" />
-      <button id="zoo-ptt-btn" onmousedown="startWhistlePTT(event)" onmouseup="stopWhistlePTT(event)" onmouseleave="if(window._whistleRec)stopWhistlePTT(event)" ontouchstart="startWhistlePTT(event)" ontouchend="stopWhistlePTT(event)" title="Hold to record voice with Cactus Whistle S2T (whistle_d4.cact)">🎙️ Hold to Speak</button>
+      <input id="zoo-prompt" type="text" placeholder="Type or hold 🎙️ on phone & say 'please do a backflip'..." onkeydown="event.stopPropagation(); if(event.key==='Enter')sendNeedlePrompt()" onkeyup="event.stopPropagation()" />
+      <button id="zoo-ptt-btn" onmousedown="startWhistlePTT(event)" onmouseup="stopWhistlePTT(event)" onmouseleave="if(window._whistleRec)stopWhistlePTT(event)" ontouchstart="startWhistlePTT(event)" ontouchend="stopWhistlePTT(event)" title="Smartphone Web UI PTT -> Wi-Fi -> Pi Zero W Cactus Whistle S2T (whistle_d4.cact) -> Needle 3">🎙️ Hold to Speak</button>
       <button onclick="sendNeedlePrompt()">Ask</button>
     </div>
-    <div id="zoo-needle-status">🎙️ Hold "Hold to Speak" (Whistle S2T) or type a request — say "please"!</div>
+    <div id="zoo-needle-status">🎙️ Hold "Hold to Speak" on your Smartphone or PC (Whistle S2T -> Needle 3) — remember to say "please"!</div>
   </div>
   <div style="padding:10px 16px; border-bottom:1px solid rgba(148,163,184,0.2); background:rgba(15,23,42,0.85);">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
@@ -1454,6 +1575,20 @@ async function pollSlamRadar() {
     ctx.lineTo(dx + Math.cos(headWorldYaw) * 14, dy - Math.sin(headWorldYaw) * 14);
     ctx.stroke();
 
+    // Draw Active Closed-Loop Waypoint Target if active
+    if (data.waypoint_active && data.waypoint_xy) {
+      const [wx, wy] = toPx(data.waypoint_xy[0], data.waypoint_xy[1]);
+      ctx.strokeStyle = '#ec4899';
+      ctx.lineWidth = 1.8;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.moveTo(dx, dy); ctx.lineTo(wx, wy); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#f472b6';
+      ctx.beginPath(); ctx.arc(wx, wy, 4.5, 0, Math.PI * 2); ctx.fill();
+      ctx.font = 'bold 9px monospace';
+      ctx.fillText(`🎯(${data.waypoint_xy[0].toFixed(2)},${data.waypoint_xy[1].toFixed(2)})`, wx + 6, wy - 4);
+    }
+
     // Top-left HUD: Stance Foot Contact LEDs (LeggedEstimator)
     ctx.fillStyle = 'rgba(15,23,42,0.82)';
     ctx.fillRect(6, 6, 172, 20);
@@ -1534,6 +1669,24 @@ async function pollSlamRadar() {
 loadZooCatalog();
 setInterval(pollSlamRadar, 200);
 pollSlamRadar();
+const _radCv = document.getElementById('slam-radar-canvas');
+if (_radCv) {
+  _radCv.style.cursor = 'crosshair';
+  _radCv.title = 'Click anywhere on the SLAM radar to navigate closed-loop using ONLY the GTSAM optimized pose!';
+  _radCv.addEventListener('pointerdown', async (e) => {
+    const rect = _radCv.getBoundingClientRect();
+    const px = (e.clientX - rect.left) * (_radCv.width / rect.width);
+    const py = (e.clientY - rect.top) * (_radCv.height / rect.height);
+    const wx = (px - _radCv.width * 0.5) / 42.0;
+    const wy = (_radCv.height * 0.5 - py) / 42.0;
+    await fetch('/api/slam/waypoint', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({x: wx, y: wy})
+    });
+    pollSlamRadar();
+  });
+}
 </script>
 """
 
@@ -1572,9 +1725,32 @@ def start_web_ui_server(
     @app.get("/schematic")
     def schematic():
         sch_html = ROOT_DIR / "diagrams" / "hardware_schematic" / "Microduck_EasyEDA_Interactive.html"
+        if not sch_html.is_file():
+            sch_html = ROOT_DIR / "diagrams" / "Microduck_EasyEDA_Interactive.html"
         if sch_html.is_file():
             return HTMLResponse(sch_html.read_text(encoding="utf-8"))
         raise HTTPException(404, "Schematic file not found")
+
+    @app.get("/slam-paper")
+    def slam_paper():
+        vis_html = ROOT_DIR / "docs" / "CONTINUOUS_TIME_GP_DM_VLIO_VISUALIZER.html"
+        if vis_html.is_file():
+            return HTMLResponse(vis_html.read_text(encoding="utf-8"))
+        raise HTTPException(404, "SLAM Visualizer HTML not found")
+
+    @app.get("/gtsam-lab")
+    def gtsam_lab():
+        lab_html = ROOT_DIR / "docs" / "GTSAM_INTERACTIVE_PLAYGROUND.html"
+        if lab_html.is_file():
+            return HTMLResponse(lab_html.read_text(encoding="utf-8"))
+        raise HTTPException(404, "GTSAM Interactive Playground HTML not found")
+
+    @app.get("/dmvio-inspector")
+    def dmvio_inspector():
+        insp_html = ROOT_DIR / "docs" / "DMVIO_VS_GP_INSPECTOR.html"
+        if insp_html.is_file():
+            return HTMLResponse(insp_html.read_text(encoding="utf-8"))
+        raise HTTPException(404, "DM-VIO vs GP Inspector HTML not found")
 
     @app.get("/api/slam")
     def api_slam():
@@ -1582,13 +1758,28 @@ def start_web_ui_server(
             return {"metrics": {}, "gt_path": [], "dr_path": [], "opt_path": [], "landmarks_est": [], "active_rays": [], "patrol_active": False}
         snap = bridge.slam.snapshot_json()
         snap["patrol_active"] = bool(getattr(bridge, "slam_patrol_active", False))
+        snap["waypoint_active"] = bool(getattr(bridge, "slam_waypoint_active", False))
+        snap["waypoint_xy"] = list(getattr(bridge, "slam_waypoint_xy", (0.85, 0.0)))
         return snap
 
     @app.post("/api/slam/reset")
     def api_slam_reset():
         if bridge is not None:
             bridge.slam.reset(Pose2(float(bridge.data.qpos[0]), float(bridge.data.qpos[1]), 0.0))
+            bridge.slam_waypoint_active = False
         return {"ok": True}
+
+    @app.post("/api/slam/waypoint")
+    def api_slam_waypoint(body: dict = Body(...)):
+        if bridge is None:
+            return {"active": False}
+        wx = float(np.clip(body.get("x", 0.85), -1.8, 1.8))
+        wy = float(np.clip(body.get("y", 0.0), -1.8, 1.8))
+        bridge.slam_patrol_active = False
+        bridge.slam_waypoint_active = True
+        bridge.slam_waypoint_xy = (round(wx, 3), round(wy, 3))
+        ctrl.set_mode("policy")
+        return {"active": True, "waypoint_xy": bridge.slam_waypoint_xy}
 
     @app.post("/api/slam/patrol")
     def api_slam_patrol():
@@ -1597,6 +1788,7 @@ def start_web_ui_server(
         active = not bool(getattr(bridge, "slam_patrol_active", False))
         bridge.slam_patrol_active = active
         if active:
+            bridge.slam_waypoint_active = False
             ctrl.set_mode("policy")
         else:
             ctrl.command(twist=[0.0, 0.0, 0.0], head=[0.0, 0.0, 0.0, 0.0], mouth=0.0)
@@ -1724,6 +1916,27 @@ def start_web_ui_server(
     @app.post("/api/command")
     def api_command(body: dict = Body(...)):
         try:
+            if bridge is not None and getattr(bridge, "slam_waypoint_active", False):
+                tw = body.get("twist", [0.0, 0.0, 0.0])
+                if not tw or all(abs(float(v)) < 1e-3 for v in tw):
+                    opt_p = bridge.slam.optimized_poses[-1] if bridge.slam.optimized_poses else Pose2(0.0, 0.0, 0.0)
+                    wx, wy = getattr(bridge, "slam_waypoint_xy", (0.85, 0.0))
+                    dx_wp, dy_wp = wx - opt_p.x, wy - opt_p.y
+                    dist_wp = math.hypot(dx_wp, dy_wp)
+                    if dist_wp < 0.06:
+                        bridge.slam_waypoint_active = False
+                        return ctrl.command(twist=[0.0, 0.0, 0.0], head=[0.0, 0.0, 0.0, 0.0], mouth=0.0)
+                    err_yaw = math.atan2(math.sin(math.atan2(dy_wp, dx_wp) - opt_p.theta), math.cos(math.atan2(dy_wp, dx_wp) - opt_p.theta))
+                    wz_cmd = float(np.clip(1.6 * err_yaw, -0.85, 0.85))
+                    vx_cmd = 0.05 if abs(err_yaw) > 0.65 else float(np.clip(0.65 * dist_wp, 0.06, 0.19))
+                    t_sim = float(bridge.data.time)
+                    return ctrl.command(
+                        twist=[vx_cmd, 0.0, wz_cmd],
+                        head=[0.0, 0.10 * math.cos(t_sim * 1.3), 0.48 * math.sin(t_sim * 2.2), 0.0],
+                        mouth=0.0,
+                    )
+                else:
+                    bridge.slam_waypoint_active = False
             if bridge is not None and getattr(bridge, "slam_patrol_active", False):
                 tw = body.get("twist", [0.0, 0.0, 0.0])
                 if not tw or all(abs(float(v)) < 1e-3 for v in tw):
@@ -1859,7 +2072,7 @@ def start_web_ui_server(
     app.mount("/", StaticFiles(directory=str(assets_dir)), name="assets")
 
     def _serve():
-        uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
+        uvicorn.run(app, host="0.0.0.0", port=port, log_level="warning")
 
     threading.Thread(target=_serve, name="webui", daemon=True).start()
 
@@ -2259,7 +2472,47 @@ def run_interactive_sim(
 
     threading.Thread(target=terminal_loop, daemon=True).start()
 
-    with mujoco.viewer.launch_passive(bridge.model, bridge.data) as viewer:
+    mj_teleop = {"until": 0.0, "vx": 0.0, "vy": 0.0, "wz": 0.0, "hyaw": 0.0}
+
+    def on_mj_key(keycode: int) -> None:
+        now_t = time.perf_counter()
+        if ctrl.mode not in ("policy", "calibrate", "servo_debug"):
+            try:
+                ctrl.set_mode("policy")
+            except Exception:
+                pass
+        if keycode in (ord("W"), ord("w"), 265):
+            bridge.slam_patrol_active = False
+            mj_teleop.update({"until": now_t + 0.45, "vx": 0.20, "vy": 0.0, "wz": 0.0})
+        elif keycode in (ord("S"), ord("s"), 264):
+            bridge.slam_patrol_active = False
+            mj_teleop.update({"until": now_t + 0.45, "vx": -0.18, "vy": 0.0, "wz": 0.0})
+        elif keycode in (ord("A"), ord("a"), 263):
+            bridge.slam_patrol_active = False
+            mj_teleop.update({"until": now_t + 0.45, "vx": 0.0, "vy": 0.0, "wz": 1.35})
+        elif keycode in (ord("D"), ord("d"), 262):
+            bridge.slam_patrol_active = False
+            mj_teleop.update({"until": now_t + 0.45, "vx": 0.0, "vy": 0.0, "wz": -1.35})
+        elif keycode in (ord("Q"), ord("q")):
+            bridge.slam_patrol_active = False
+            mj_teleop.update({"until": now_t + 0.45, "vx": 0.0, "vy": 0.18, "wz": 0.0})
+        elif keycode in (ord("E"), ord("e")):
+            bridge.slam_patrol_active = False
+            mj_teleop.update({"until": now_t + 0.45, "vx": 0.0, "vy": -0.18, "wz": 0.0})
+        elif keycode in (ord("J"), ord("j")):
+            mj_teleop["hyaw"] = min(0.85, mj_teleop["hyaw"] + 0.15)
+            mj_teleop["until"] = max(mj_teleop["until"], now_t + 0.25)
+        elif keycode in (ord("L"), ord("l")):
+            mj_teleop["hyaw"] = max(-0.85, mj_teleop["hyaw"] - 0.15)
+            mj_teleop["until"] = max(mj_teleop["until"], now_t + 0.25)
+        elif keycode == 32:  # Space
+            bridge.slam_patrol_active = False
+            mj_teleop.update({"until": 0.0, "vx": 0.0, "vy": 0.0, "wz": 0.0})
+            ctrl.command(twist=[0.0, 0.0, 0.0], head=[0.0, 0.0, mj_teleop["hyaw"], 0.0], mouth=0.0)
+        elif keycode in (ord("P"), ord("p")):
+            bridge.slam_patrol_active = not bool(getattr(bridge, "slam_patrol_active", False))
+
+    with mujoco.viewer.launch_passive(bridge.model, bridge.data, key_callback=on_mj_key) as viewer:
         viewer.cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
         viewer.cam.trackbodyid = bridge.trunk_body_id
         viewer.cam.distance = 0.65
@@ -2276,12 +2529,46 @@ def run_interactive_sim(
         if getattr(bridge, "slam_patrol_active", False):
             ctrl.command(twist=[0.19, 0.0, 0.42], head=[0.0, 0.10, 0.25, 0.0], mouth=0.0)
 
+        was_mj_teleop = False
         tick = 0
         while viewer.is_running():
             t0 = time.perf_counter()
             if not bridge.external_hil_active:
                 ctrl.web_time = time.perf_counter()
-                if getattr(bridge, "slam_patrol_active", False) and (tick % 5 == 0):
+                if t0 < mj_teleop["until"]:
+                    was_mj_teleop = True
+                    ctrl.command(
+                        twist=[mj_teleop["vx"], mj_teleop["vy"], mj_teleop["wz"]],
+                        head=[0.0, 0.0, mj_teleop["hyaw"], 0.0],
+                        mouth=0.0,
+                    )
+                elif was_mj_teleop:
+                    was_mj_teleop = False
+                    ctrl.command(twist=[0.0, 0.0, 0.0], head=[0.0, 0.0, mj_teleop["hyaw"], 0.0], mouth=0.0)
+                elif getattr(bridge, "slam_waypoint_active", False) and (tick % 5 == 0):
+                    if ctrl.mode not in ("policy", "calibrate", "servo_debug"):
+                        try:
+                            ctrl.set_mode("policy")
+                        except Exception:
+                            pass
+                    opt_p = bridge.slam.optimized_poses[-1] if bridge.slam.optimized_poses else Pose2(0.0, 0.0, 0.0)
+                    wx, wy = getattr(bridge, "slam_waypoint_xy", (0.85, 0.0))
+                    dx_wp, dy_wp = wx - opt_p.x, wy - opt_p.y
+                    dist_wp = math.hypot(dx_wp, dy_wp)
+                    if dist_wp < 0.06:
+                        bridge.slam_waypoint_active = False
+                        ctrl.command(twist=[0.0, 0.0, 0.0], head=[0.0, 0.0, 0.0, 0.0], mouth=0.0)
+                    else:
+                        err_yaw = math.atan2(math.sin(math.atan2(dy_wp, dx_wp) - opt_p.theta), math.cos(math.atan2(dy_wp, dx_wp) - opt_p.theta))
+                        wz_cmd = float(np.clip(1.6 * err_yaw, -0.85, 0.85))
+                        vx_cmd = 0.05 if abs(err_yaw) > 0.65 else float(np.clip(0.65 * dist_wp, 0.06, 0.19))
+                        t_sim = float(bridge.data.time)
+                        ctrl.command(
+                            twist=[vx_cmd, 0.0, wz_cmd],
+                            head=[0.0, 0.10 * math.cos(t_sim * 1.3), 0.48 * math.sin(t_sim * 2.2), 0.0],
+                            mouth=0.0,
+                        )
+                elif getattr(bridge, "slam_patrol_active", False) and (tick % 5 == 0):
                     if ctrl.mode not in ("policy", "calibrate", "servo_debug"):
                         try:
                             ctrl.set_mode("policy")

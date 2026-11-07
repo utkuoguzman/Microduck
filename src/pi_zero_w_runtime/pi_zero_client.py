@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone ONNX-Free Runtime & HIL Client for Raspberry Pi Zero W (v1.1) + ESP32 DevKit V1.
+"""Standalone ONNX-Free Runtime & HIL Client for Raspberry Pi Zero W (v1.1) + ESP32-C3 SuperMini.
 
 Why this exists:
 - The Raspberry Pi Zero W (v1.1) uses an ARMv6 32-bit CPU (BCM2835, armv6l, 512 MB RAM),
@@ -12,10 +12,10 @@ Supported Hardware / Emulation Backends:
 1. `--hil-udp <PC_IP>:9528`
    Streams 240-byte `DQS1` state packets and 80-byte `DQC1` command packets over Wi-Fi UDP
    to/from `xgoduck_sim_and_hil.py` running MuJoCo on your PC.
-2. `--esp32-serial /dev/ttyUSB0` (or `COM3` on Windows)
+2. `--esp32-serial /dev/serial0` (Pi Zero W hardware UART) or `/dev/ttyACM0` / `COM3`
    Streams framed `[0xA5, 0x5A, type, len, payload, crc8]` packets at 921600 baud to/from
-   the ESP32 DevKit V1 running `esp32_xgoduck_bridge.ino` (works with real Feetech 1910
-   servos OR with a bare ESP32 in desk-emulation mode!).
+   the ESP32-C3 SuperMini (or ESP32 DevKit V1) running `esp32_xgoduck_bridge.ino` (works with
+   real Feetech 1910 servos OR with a bare ESP32-C3 SuperMini in desk-emulation mode!).
 """
 from __future__ import annotations
 

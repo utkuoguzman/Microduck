@@ -41,6 +41,10 @@ if str(WHISTLE_REPO_TOOLS) not in sys.path:
 
 # Domain keywords for optional keyword biasing in Cactus Whistle
 DUCK_BIAS_KEYWORDS = [
+    "look up",
+    "look at me",
+    "cut it out",
+    "come back to mother",
     "please",
     "walk forward",
     "walk backward",
@@ -65,6 +69,19 @@ DUCK_BIAS_KEYWORDS = [
     "kick",
     "roller",
 ]
+
+INTENT_LOOK_UP = "LOOK_UP"
+INTENT_CUT_IT_OUT = "CUT_IT_OUT"
+
+
+def classify_whistle_party_trick_intent(text: str) -> Optional[str]:
+    """Detect Step 4 ('look up') and Step 6 ('cut it out') party-trick voice commands from Whistle S2T text."""
+    lower = text.strip().lower().rstrip(".!?")
+    if any(kw in lower for kw in ("cut it out", "cut that out", "come back to mother", "back to mother", "return to mother")):
+        return INTENT_CUT_IT_OUT
+    if any(kw in lower for kw in ("look up", "look at me", "look here")):
+        return INTENT_LOOK_UP
+    return None
 
 
 def ensure_whistle_models() -> Tuple[Path, Path]:
@@ -312,3 +329,12 @@ def synthesize_spoken_wav_windows(phrase: str) -> bytes:
                 tmp_file.unlink()
             except OSError:
                 pass
+
+
+if __name__ == "__main__":
+    assert classify_whistle_party_trick_intent("look up") == INTENT_LOOK_UP
+    assert classify_whistle_party_trick_intent("Please look at me!") == INTENT_LOOK_UP
+    assert classify_whistle_party_trick_intent("cut it out") == INTENT_CUT_IT_OUT
+    assert classify_whistle_party_trick_intent("Hey, come back to mother.") == INTENT_CUT_IT_OUT
+    assert classify_whistle_party_trick_intent("please walk forward") is None
+    print("[WhistleS2T Self-Test] Party-trick voice intents ('look up' -> LOOK_UP, 'cut it out' -> CUT_IT_OUT) verified OK.")
