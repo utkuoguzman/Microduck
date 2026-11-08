@@ -1,133 +1,220 @@
 <mujoco model="scene">
-    <include file="robot_allcollisions.xml" />
-
+    <compiler meshdir="assets" texturedir="assets" />
     <visual>
-        <headlight diffuse="0.6 0.6 0.6" ambient="0.35 0.35 0.35" specular="0 0 0" />
-        <rgba haze="0.15 0.25 0.35 1" />
-        <global azimuth="160" elevation="-20" />
-        <map znear="0.003" zfar="15.0" />
+        <quality shadowsize="4096" offsamples="4" numslices="32" numstacks="24" />
+        <headlight active="1" diffuse="0.72 0.72 0.75" ambient="0.52 0.52 0.55" specular="0.35 0.35 0.38" />
+        <rgba haze="0.72 0.76 0.82 1" />
+        <global azimuth="135" elevation="-20" fovy="45" />
+        <map znear="0.003" zfar="18.0" shadowclip="0.6" shadowscale="0.65" />
     </visual>
 
     <asset>
-        <texture type="skybox" builtin="gradient" rgb1="0.32 0.52 0.74" rgb2="0.18 0.28 0.42" width="512"
+        <!-- MuJoCo 4.0.0 Filament Studio Bright Indoor Skybox -->
+        <texture type="skybox" builtin="gradient" rgb1="0.82 0.86 0.92" rgb2="0.58 0.62 0.70" width="512"
             height="3072" />
-        <texture type="2d" name="groundplane" builtin="checker" mark="edge" rgb1="0.2 0.3 0.4"
-            rgb2="0.1 0.2 0.3"
-            markrgb="0.8 0.8 0.8" width="300" height="300" />
-        <material name="groundplane" texture="groundplane" texuniform="true" texrepeat="5 5"
-            reflectance="0.2" />
+
+        <!-- Living Room Environment Textures (Extracted from 3d_models/living_room_environment/living_room_environment.usdz) -->
+        <texture name="lr_tex_001" type="2d" file="living_room/Material.001_baseColor.png" />
+        <texture name="lr_tex_002" type="2d" file="living_room/Material.002_baseColor.png" />
+        <texture name="lr_tex_004" type="2d" file="living_room/Material.004_baseColor.png" />
+        <texture name="lr_tex_008" type="2d" file="living_room/Material.008_baseColor.png" />
+        <texture name="lr_tex_009" type="2d" file="living_room/Material.009_baseColor.png" />
+        <texture name="lr_tex_011" type="2d" file="living_room/Material.011_baseColor.png" />
+        <texture name="lr_tex_012" type="2d" file="living_room/Material.012_baseColor.png" />
+        <texture name="lr_tex_painting" type="2d" file="living_room/8_20260512190452_baseColor_cutoff68.png" />
+
+        <!-- Living Room Environment PBR Materials (Warm Well-Lit Indoor Albedo & Ambient Bounce) -->
+        <material name="lr_Mat_001" texture="lr_tex_001" metallic="0.04" roughness="0.50" specular="0.25" shininess="0.30" emission="0.12" />
+        <material name="lr_Mat_002" texture="lr_tex_002" metallic="0.04" roughness="0.48" specular="0.25" shininess="0.30" emission="0.12" />
+        <material name="lr_Mat_003" rgba="0.88 0.86 0.83 1" metallic="0.04" roughness="0.72" specular="0.20" shininess="0.25" emission="0.12" />
+        <material name="lr_Mat_004" texture="lr_tex_004" metallic="0.06" roughness="0.40" specular="0.32" shininess="0.35" emission="0.12" />
+        <material name="lr_Mat_006" rgba="0.56 0.58 0.62 1" metallic="0.03" roughness="0.80" specular="0.15" shininess="0.20" emission="0.10" />
+        <material name="lr_Mat_008" texture="lr_tex_008" metallic="0.05" roughness="0.50" specular="0.22" shininess="0.25" emission="0.12" />
+        <material name="lr_Mat_009" texture="lr_tex_009" metallic="0.08" roughness="0.36" specular="0.36" shininess="0.40" emission="0.12" />
+        <material name="lr_Mat_010" rgba="0.85 0.85 0.86 1" metallic="0.80" roughness="0.26" specular="0.75" shininess="0.70" emission="0.10" />
+        <material name="lr_Mat_011" texture="lr_tex_011" metallic="0.08" roughness="0.38" specular="0.34" shininess="0.35" emission="0.12" />
+        <material name="lr_Mat_012" texture="lr_tex_012" metallic="0.04" roughness="0.58" specular="0.22" shininess="0.25" emission="0.12" />
+        <material name="lr_mat_floor" rgba="0.78 0.74 0.68 1" metallic="0.06" roughness="0.36" specular="0.45" shininess="0.45" reflectance="0.0" emission="0.14" />
+        <material name="lr_Mat_painting" texture="lr_tex_painting" metallic="0.04" roughness="0.42" specular="0.28" shininess="0.30" emission="0.14" />
+
+        <!-- Living Room Environment Meshes -->
+        <mesh name="lr_Cube_Material_003_0" file="living_room/Cube_Material_003_0.obj" />
+        <mesh name="lr_Cube_001_Material_006_0" file="living_room/Cube_001_Material_006_0.obj" />
+        <mesh name="lr_Cube_002_Material_008_0" file="living_room/Cube_002_Material_008_0.obj" />
+        <mesh name="lr_Cube_003_Material_002_0" file="living_room/Cube_003_Material_002_0.obj" />
+        <mesh name="lr_Cylinder_Material_010_0" file="living_room/Cylinder_Material_010_0.obj" />
+        <mesh name="lr_Cylinder_001_Material_010_0" file="living_room/Cylinder_001_Material_010_0.obj" />
+        <mesh name="lr_Cylinder_002_Material_010_0" file="living_room/Cylinder_002_Material_010_0.obj" />
+        <mesh name="lr_Cylinder_003_Material_010_0" file="living_room/Cylinder_003_Material_010_0.obj" />
+        <mesh name="lr_Cylinder_004_Material_010_0" file="living_room/Cylinder_004_Material_010_0.obj" />
+        <mesh name="lr_Plane______________0" file="living_room/Plane______________0.obj" inertia="shell" />
+        <mesh name="lr_Plane_001_Material_001_0" file="living_room/Plane_001_Material_001_0.obj" inertia="shell" />
+        <mesh name="lr_Plane_002_Material_001_0" file="living_room/Plane_002_Material_001_0.obj" inertia="shell" />
+        <mesh name="lr_Plane_003_Material_002_0" file="living_room/Plane_003_Material_002_0.obj" inertia="shell" />
+        <mesh name="lr_Plane_004_Material_002_0" file="living_room/Plane_004_Material_002_0.obj" inertia="shell" />
+        <mesh name="lr_material_Material_004_0" file="living_room/material_Material_004_0.obj" />
+        <mesh name="lr_material_001_Material_009_0" file="living_room/material_001_Material_009_0.obj" />
+        <mesh name="lr_material_002_Material_011_0" file="living_room/material_002_Material_011_0.obj" />
+        <mesh name="lr_material_003_Material_012_0" file="living_room/material_003_Material_012_0.obj" />
+        <mesh name="lr_Painting_8_20260512190452_0" file="living_room/Painting_8_20260512190452_0.obj" inertia="shell" />
+
+        <!-- MuJoCo 4.0.0 Filament PBR Arena & Landmark Materials -->
+        <material name="mat_cyan_anodized" rgba="0.12 0.78 0.96 1" metallic="0.55" roughness="0.24" specular="0.85" shininess="0.80" reflectance="0.20" />
+        <material name="mat_emerald_anodized" rgba="0.16 0.88 0.44 1" metallic="0.52" roughness="0.24" specular="0.85" shininess="0.80" reflectance="0.20" />
+        <material name="mat_cobalt_anodized" rgba="0.22 0.56 0.98 1" metallic="0.58" roughness="0.22" specular="0.88" shininess="0.82" reflectance="0.22" />
+        <material name="mat_violet_anodized" rgba="0.70 0.34 0.98 1" metallic="0.54" roughness="0.24" specular="0.86" shininess="0.80" reflectance="0.20" />
+        <material name="mat_amber_satin" rgba="0.98 0.56 0.16 1" metallic="0.25" roughness="0.28" specular="0.78" shininess="0.72" reflectance="0.15" />
+        <material name="mat_coral_satin" rgba="0.96 0.28 0.34 1" metallic="0.28" roughness="0.28" specular="0.78" shininess="0.72" reflectance="0.15" />
+        <material name="mat_magenta_beacon" rgba="0.94 0.26 0.66 1" metallic="0.45" roughness="0.22" specular="0.88" shininess="0.82" reflectance="0.22" />
+        <material name="mat_gold_chrome" rgba="0.98 0.78 0.15 1" metallic="0.78" roughness="0.18" specular="0.95" shininess="0.90" reflectance="0.30" emission="0.06" />
+        <material name="mat_ceramic_white" rgba="0.96 0.97 0.99 1" metallic="0.08" roughness="0.18" specular="0.85" shininess="0.80" reflectance="0.18" />
+        <material name="mat_titanium_dark" rgba="0.16 0.21 0.30 1" metallic="0.68" roughness="0.26" specular="0.85" shininess="0.80" reflectance="0.20" />
+        <material name="mat_ramp_cyan" rgba="0.20 0.66 0.90 1" metallic="0.22" roughness="0.34" specular="0.68" shininess="0.62" reflectance="0.12" />
+        <material name="mat_stage_deck" rgba="0.16 0.56 0.80 1" metallic="0.28" roughness="0.30" specular="0.72" shininess="0.66" reflectance="0.14" />
+        <material name="mat_step_brass_1" rgba="0.86 0.65 0.18 1" metallic="0.32" roughness="0.30" specular="0.75" shininess="0.70" reflectance="0.14" />
+        <material name="mat_step_brass_2" rgba="0.93 0.73 0.22 1" metallic="0.36" roughness="0.26" specular="0.80" shininess="0.74" reflectance="0.16" />
+        <material name="mat_bollard_steel" rgba="0.30 0.45 0.70 1" metallic="0.62" roughness="0.25" specular="0.84" shininess="0.78" reflectance="0.20" />
+        <material name="mat_bollard_cap" rgba="0.82 0.26 0.42 1" metallic="0.38" roughness="0.26" specular="0.78" shininess="0.72" reflectance="0.16" />
+        <material name="mat_human_trouser" rgba="0.98 0.22 0.05 1" metallic="0.02" roughness="0.65" specular="0.12" shininess="0.20" emission="0.12" />
+        <material name="mat_human_shoe" rgba="0.98 0.86 0.06 1" metallic="0.05" roughness="0.48" specular="0.20" shininess="0.30" emission="0.12" />
+        <material name="mat_fiducial_neon_green" rgba="0.02 0.98 0.18 1" metallic="0.02" roughness="0.35" specular="0.30" shininess="0.40" emission="0.35" />
     </asset>
 
     <worldbody>
-        <light pos="0 0 3.5" dir="0 0 -1" directional="true" />
-        <geom name="floor" size="0 0 0.05" pos="0 0 0" type="plane" material="groundplane" />
+        <!-- MuJoCo 4.0.0 Indoor Living Room Multi-Light PBR Setup (Directional + Omnidirectional Point Lights) -->
+        <light name="studio_key_sun" type="directional" pos="0.25 -0.70 1.65" dir="-0.15 0.18 -1.0" castshadow="false"
+            diffuse="0.92 0.90 0.85" specular="0.50 0.50 0.46" />
+        <light name="studio_overhead_soft" type="directional" pos="-0.45 0.25 1.65" dir="0.18 -0.20 -1.0" castshadow="false"
+            diffuse="0.78 0.80 0.85" specular="0.35 0.38 0.42" />
+        <light name="studio_sky_fill" type="point" pos="0.35 -0.70 1.55" range="20" castshadow="true"
+            diffuse="0.95 0.92 0.86" specular="0.45 0.45 0.42" attenuation="1 0.01 0.001" />
+        <light name="studio_sofa_fill" type="point" pos="-0.55 0.35 1.55" range="20" castshadow="false"
+            diffuse="0.85 0.86 0.90" specular="0.32 0.32 0.36" attenuation="1 0.01 0.001" />
 
-        <!-- GTSAM 4.3 & DM-VIO 3D Arena Landmarks / Obstacles (matches DEFAULT_WORLD_LANDMARKS) -->
-        <!-- 0: ArUco_Dock_0 at (0.85, 0.55) -->
-        <body name="lm_0_ArUco_Dock_0" pos="0.85 0.55 0">
-            <geom name="landmark_0_post" type="cylinder" size="0.045 0.14" pos="0 0 0.14" rgba="0.15 0.75 0.95 1" />
-            <geom name="landmark_0_band" type="box" size="0.052 0.052 0.025" pos="0 0 0.14" rgba="0.98 0.98 0.98 1" />
-            <geom name="landmark_0_cap" type="box" size="0.055 0.055 0.045" pos="0 0 0.30" rgba="0.98 0.75 0.15 1" />
+        <!-- Invisible Physics Floor Plane at z = 0.0002 m (below lr_mesh_0 at z = 0.001 m so it never shadows/occludes the floor mesh) -->
+        <geom name="floor" size="0 0 0.05" pos="0 -0.70 0.0002" type="plane" rgba="0.74 0.70 0.64 0" group="3" />
+
+        <!-- Living Room 3D Environment World Geoms (shifted -0.0978m in Z so Plane______________0 sits at z = 0.001m = 0.1cm) -->
+        <!-- lr_mesh_0 (floor) stays in group="2", while lr_mesh_1..18 (bookcase, sofa, table, walls) are in group="1" so head_camera mj_multiRay & VL53L0XV2 ToF raycast them! -->
+        <geom name="lr_mesh_0" type="mesh" pos="0 0 -0.0978" mesh="lr_Plane______________0" material="lr_mat_floor" contype="0" conaffinity="0" group="2" />
+        <geom name="lr_mesh_1" type="mesh" pos="0 0 -0.0978" mesh="lr_Cube_001_Material_006_0" material="lr_Mat_006" contype="0" conaffinity="0" group="1" />
+        <geom name="lr_mesh_2" type="mesh" pos="0 0 -0.0978" mesh="lr_material_001_Material_009_0" material="lr_Mat_009" contype="0" conaffinity="0" group="1" />
+        <geom name="lr_mesh_3" type="mesh" pos="0 0 -0.0978" mesh="lr_material_Material_004_0" material="lr_Mat_004" contype="0" conaffinity="0" group="1" />
+        <geom name="lr_mesh_4" type="mesh" pos="0 0 -0.0978" mesh="lr_material_002_Material_011_0" material="lr_Mat_011" contype="0" conaffinity="0" group="1" />
+        <geom name="lr_mesh_5" type="mesh" pos="0 0 -0.0978" mesh="lr_material_003_Material_012_0" material="lr_Mat_012" contype="0" conaffinity="0" group="1" />
+        <geom name="lr_mesh_6" type="mesh" pos="0 0 -0.0978" mesh="lr_Plane_001_Material_001_0" material="lr_Mat_001" contype="0" conaffinity="0" group="1" />
+        <geom name="lr_mesh_7" type="mesh" pos="0 0 -0.0978" mesh="lr_Plane_002_Material_001_0" material="lr_Mat_001" contype="0" conaffinity="0" group="1" />
+        <geom name="lr_mesh_8" type="mesh" pos="0 0 -0.0978" mesh="lr_Plane_003_Material_002_0" material="lr_Mat_002" contype="0" conaffinity="0" group="1" />
+        <geom name="lr_mesh_10" type="mesh" pos="0 0 -0.0978" mesh="lr_Cube_Material_003_0" material="lr_Mat_003" contype="0" conaffinity="0" group="1" />
+        <geom name="lr_mesh_12" type="mesh" pos="0 0 -0.0978" mesh="lr_Cube_003_Material_002_0" material="lr_Mat_002" contype="0" conaffinity="0" group="1" />
+        <geom name="lr_mesh_18" type="mesh" pos="0 0 -0.0978" mesh="lr_Painting_8_20260512190452_0" material="lr_Mat_painting" contype="0" conaffinity="0" group="1" />
+
+        <!-- Environmental Obstacles Centered around y = -0.70 m (-70 cm) and z = 0.001 m (0.1 cm) in the Living Room -->
+        <!-- 0: ArUco_Dock_0 at (0.85, -0.15, 0.001) -->
+        <body name="lm_0_ArUco_Dock_0" pos="0.85 -0.15 0.001">
+            <geom name="landmark_0_post" type="cylinder" size="0.045 0.14" pos="0 0 0.14" material="mat_cyan_anodized" rgba="0.15 0.75 0.95 1" />
+            <geom name="landmark_0_band" type="box" size="0.052 0.052 0.025" pos="0 0 0.14" material="mat_ceramic_white" rgba="0.98 0.98 0.98 1" />
+            <geom name="landmark_0_cap" type="box" size="0.055 0.055 0.045" pos="0 0 0.30" material="mat_gold_chrome" rgba="0.98 0.75 0.15 1" />
         </body>
 
-        <!-- 1: ArUco_Gate_1 at (0.90, -0.55) -->
-        <body name="lm_1_ArUco_Gate_1" pos="0.90 -0.55 0">
-            <geom name="landmark_1_post" type="cylinder" size="0.045 0.14" pos="0 0 0.14" rgba="0.20 0.85 0.45 1" />
-            <geom name="landmark_1_band" type="box" size="0.052 0.052 0.025" pos="0 0 0.14" rgba="0.98 0.98 0.98 1" />
-            <geom name="landmark_1_cap" type="box" size="0.055 0.055 0.045" pos="0 0 0.30" rgba="0.98 0.75 0.15 1" />
+        <!-- 1: ArUco_Gate_1 at (0.90, -1.25, 0.001) -->
+        <body name="lm_1_ArUco_Gate_1" pos="0.90 -1.25 0.001">
+            <geom name="landmark_1_post" type="cylinder" size="0.045 0.14" pos="0 0 0.14" material="mat_emerald_anodized" rgba="0.20 0.85 0.45 1" />
+            <geom name="landmark_1_band" type="box" size="0.052 0.052 0.025" pos="0 0 0.14" material="mat_ceramic_white" rgba="0.98 0.98 0.98 1" />
+            <geom name="landmark_1_cap" type="box" size="0.055 0.055 0.045" pos="0 0 0.30" material="mat_gold_chrome" rgba="0.98 0.75 0.15 1" />
         </body>
 
-        <!-- 2: ToF_Pillar_L at (0.05, 0.80) -->
-        <body name="lm_2_ToF_Pillar_L" pos="0.05 0.80 0">
-            <geom name="landmark_2_post" type="cylinder" size="0.055 0.18" pos="0 0 0.18" rgba="0.25 0.55 0.98 1" />
-            <geom name="landmark_2_ring" type="cylinder" size="0.062 0.025" pos="0 0 0.34" rgba="0.95 0.95 0.98 1" />
+        <!-- 2: ToF_Pillar_L at (0.05, 0.10, 0.001) -->
+        <body name="lm_2_ToF_Pillar_L" pos="0.05 0.10 0.001">
+            <geom name="landmark_2_post" type="cylinder" size="0.055 0.18" pos="0 0 0.18" material="mat_cobalt_anodized" rgba="0.25 0.55 0.98 1" />
+            <geom name="landmark_2_ring" type="cylinder" size="0.062 0.025" pos="0 0 0.34" material="mat_ceramic_white" rgba="0.95 0.95 0.98 1" />
         </body>
 
-        <!-- 3: ToF_Pillar_R at (0.05, -0.80) -->
-        <body name="lm_3_ToF_Pillar_R" pos="0.05 -0.80 0">
-            <geom name="landmark_3_post" type="cylinder" size="0.055 0.18" pos="0 0 0.18" rgba="0.68 0.35 0.98 1" />
-            <geom name="landmark_3_ring" type="cylinder" size="0.062 0.025" pos="0 0 0.34" rgba="0.95 0.95 0.98 1" />
+        <!-- 3: ToF_Pillar_R at (0.05, -1.50, 0.001) -->
+        <body name="lm_3_ToF_Pillar_R" pos="0.05 -1.50 0.001">
+            <geom name="landmark_3_post" type="cylinder" size="0.055 0.18" pos="0 0 0.18" material="mat_violet_anodized" rgba="0.68 0.35 0.98 1" />
+            <geom name="landmark_3_ring" type="cylinder" size="0.062 0.025" pos="0 0 0.34" material="mat_ceramic_white" rgba="0.95 0.95 0.98 1" />
         </body>
 
-        <!-- 4: Corner_Post_BL at (-0.80, 0.55) -->
-        <body name="lm_4_Corner_Post_BL" pos="-0.80 0.55 0">
-            <geom name="landmark_4_post" type="box" size="0.05 0.05 0.16" pos="0 0 0.16" rgba="0.98 0.55 0.18 1" />
-            <geom name="landmark_4_cap" type="cylinder" size="0.055 0.03" pos="0 0 0.34" rgba="0.15 0.20 0.30 1" />
+        <!-- 4: Corner_Post_BL at (-0.80, -0.15, 0.001) -->
+        <body name="lm_4_Corner_Post_BL" pos="-0.80 -0.15 0.001">
+            <geom name="landmark_4_post" type="box" size="0.05 0.05 0.16" pos="0 0 0.16" material="mat_amber_satin" rgba="0.98 0.55 0.18 1" />
+            <geom name="landmark_4_cap" type="cylinder" size="0.055 0.03" pos="0 0 0.34" material="mat_titanium_dark" rgba="0.15 0.20 0.30 1" />
         </body>
 
-        <!-- 5: Corner_Post_BR at (-0.80, -0.55) -->
-        <body name="lm_5_Corner_Post_BR" pos="-0.80 -0.55 0">
-            <geom name="landmark_5_post" type="box" size="0.05 0.05 0.16" pos="0 0 0.16" rgba="0.95 0.30 0.35 1" />
-            <geom name="landmark_5_cap" type="cylinder" size="0.055 0.03" pos="0 0 0.34" rgba="0.15 0.20 0.30 1" />
+        <!-- 5: Corner_Post_BR at (-0.80, -1.25, 0.001) -->
+        <body name="lm_5_Corner_Post_BR" pos="-0.80 -1.25 0.001">
+            <geom name="landmark_5_post" type="box" size="0.05 0.05 0.16" pos="0 0 0.16" material="mat_coral_satin" rgba="0.95 0.30 0.35 1" />
+            <geom name="landmark_5_cap" type="cylinder" size="0.055 0.03" pos="0 0 0.34" material="mat_titanium_dark" rgba="0.15 0.20 0.30 1" />
         </body>
 
-        <!-- 6: Soccer_Goal_Center at (1.45, 0.00) -->
-        <body name="lm_6_Soccer_Goal_Center" pos="1.45 0.00 0">
-            <geom name="landmark_6_left" type="cylinder" size="0.03 0.18" pos="0 0.22 0.18" rgba="0.98 0.80 0.15 1" />
-            <geom name="landmark_6_right" type="cylinder" size="0.03 0.18" pos="0 -0.22 0.18" rgba="0.98 0.80 0.15 1" />
-            <geom name="landmark_6_bar" type="box" size="0.03 0.25 0.025" pos="0 0 0.36" rgba="0.98 0.80 0.15 1" />
+        <!-- 6: Soccer_Goal_Center at (1.45, -0.70, 0.001) -->
+        <body name="lm_6_Soccer_Goal_Center" pos="1.45 -0.70 0.001">
+            <geom name="landmark_6_left" type="cylinder" size="0.03 0.18" pos="0 0.22 0.18" material="mat_gold_chrome" rgba="0.98 0.80 0.15 1" />
+            <geom name="landmark_6_right" type="cylinder" size="0.03 0.18" pos="0 -0.22 0.18" material="mat_gold_chrome" rgba="0.98 0.80 0.15 1" />
+            <geom name="landmark_6_bar" type="box" size="0.03 0.25 0.025" pos="0 0 0.36" material="mat_gold_chrome" rgba="0.98 0.80 0.15 1" />
         </body>
 
-        <!-- 7: Rear_Beacon at (-1.30, 0.00) -->
-        <body name="lm_7_Rear_Beacon" pos="-1.30 0.00 0">
-            <geom name="landmark_7_post" type="cylinder" size="0.05 0.17" pos="0 0 0.17" rgba="0.92 0.28 0.65 1" />
-            <geom name="landmark_7_cap" type="sphere" size="0.065" pos="0 0 0.37" rgba="0.98 0.85 0.25 1" />
+        <!-- 7: Rear_Beacon at (-1.30, -0.70, 0.001) -->
+        <body name="lm_7_Rear_Beacon" pos="-1.30 -0.70 0.001">
+            <geom name="landmark_7_post" type="cylinder" size="0.05 0.17" pos="0 0 0.17" material="mat_magenta_beacon" rgba="0.92 0.28 0.65 1" />
+            <geom name="landmark_7_cap" type="sphere" size="0.065" pos="0 0 0.37" material="mat_gold_chrome" rgba="0.98 0.85 0.25 1" />
         </body>
 
-        <!-- 8: University Campus / Convention Ramp & Stage (Flush up-ramp + 3.2cm flat stage + down-ramp) -->
-        <body name="campus_ramp_zone" pos="0.58 -0.32 0">
-            <geom name="campus_ramp_up" type="box" size="0.22 0.16 0.008" pos="-0.20 0 0.008" euler="0 -0.075 0" rgba="0.22 0.65 0.88 1" friction="1.2 0.005 0.0001" />
-            <geom name="campus_stage_top" type="box" size="0.14 0.16 0.016" pos="0.14 0 0.016" rgba="0.18 0.55 0.78 1" friction="1.2 0.005 0.0001" />
-            <geom name="campus_ramp_down" type="box" size="0.22 0.16 0.008" pos="0.48 0 0.008" euler="0 0.075 0" rgba="0.22 0.65 0.88 1" friction="1.2 0.005 0.0001" />
+        <!-- 8: University Campus / Convention Ramp & Stage at (0.58, -1.02, 0.001) -->
+        <body name="campus_ramp_zone" pos="0.58 -1.02 0.001">
+            <geom name="campus_ramp_up" type="box" size="0.22 0.16 0.008" pos="-0.20 0 0.008" euler="0 -0.075 0" material="mat_ramp_cyan" rgba="0.22 0.65 0.88 1" friction="1.2 0.005 0.0001" />
+            <geom name="campus_stage_top" type="box" size="0.14 0.16 0.016" pos="0.14 0 0.016" material="mat_stage_deck" rgba="0.18 0.55 0.78 1" friction="1.2 0.005 0.0001" />
+            <geom name="campus_ramp_down" type="box" size="0.22 0.16 0.008" pos="0.48 0 0.008" euler="0 0.075 0" material="mat_ramp_cyan" rgba="0.22 0.65 0.88 1" friction="1.2 0.005 0.0001" />
         </body>
 
-        <!-- 9: Home / Campus Traversable 2-Tier Small Steps (1.2cm & 2.2cm w/ flush beveled lips) + Low Obstacle Box (9.6cm) -->
-        <body name="campus_uneven_zone" pos="0.46 0.28 0">
-            <geom name="small_step_bevel_in" type="box" size="0.075 0.16 0.006" pos="-0.25 0 0.000" euler="0 -0.085 0" rgba="0.82 0.62 0.18 1" friction="1.2 0.005 0.0001" />
-            <geom name="small_step_1" type="box" size="0.18 0.16 0.006" pos="0.0 0 0.006" rgba="0.85 0.65 0.20 1" friction="1.2 0.005 0.0001" />
-            <geom name="small_step_2_bevel" type="box" size="0.06 0.15 0.006" pos="-0.125 0 0.011" euler="0 -0.085 0" rgba="0.90 0.70 0.22 1" friction="1.2 0.005 0.0001" />
-            <geom name="small_step_2" type="box" size="0.07 0.15 0.011" pos="0.0 0 0.011" rgba="0.92 0.72 0.24 1" friction="1.2 0.005 0.0001" />
-            <geom name="small_step_2_bevel_out" type="box" size="0.06 0.15 0.006" pos="0.125 0 0.011" euler="0 0.085 0" rgba="0.90 0.70 0.22 1" friction="1.2 0.005 0.0001" />
-            <geom name="small_step_bevel_out" type="box" size="0.075 0.16 0.006" pos="0.25 0 0.000" euler="0 0.085 0" rgba="0.82 0.62 0.18 1" friction="1.2 0.005 0.0001" />
-            <geom name="low_obstacle_box" type="box" size="0.08 0.08 0.048" pos="0.34 0.24 0.048" rgba="0.32 0.45 0.68 1" />
+        <!-- 9: Home / Campus Traversable 2-Tier Small Steps + Low Obstacle Box at (0.46, -0.42, 0.001) -->
+        <body name="campus_uneven_zone" pos="0.46 -0.42 0.001">
+            <geom name="small_step_bevel_in" type="box" size="0.075 0.16 0.006" pos="-0.25 0 0.000" euler="0 -0.085 0" material="mat_step_brass_1" rgba="0.82 0.62 0.18 1" friction="1.2 0.005 0.0001" />
+            <geom name="small_step_1" type="box" size="0.18 0.16 0.006" pos="0.0 0 0.006" material="mat_step_brass_1" rgba="0.85 0.65 0.20 1" friction="1.2 0.005 0.0001" />
+            <geom name="small_step_2_bevel" type="box" size="0.06 0.15 0.006" pos="-0.125 0 0.011" euler="0 -0.085 0" material="mat_step_brass_2" rgba="0.90 0.70 0.22 1" friction="1.2 0.005 0.0001" />
+            <geom name="small_step_2" type="box" size="0.07 0.15 0.011" pos="0.0 0 0.011" material="mat_step_brass_2" rgba="0.92 0.72 0.24 1" friction="1.2 0.005 0.0001" />
+            <geom name="small_step_2_bevel_out" type="box" size="0.06 0.15 0.006" pos="0.125 0 0.011" euler="0 0.085 0" material="mat_step_brass_2" rgba="0.90 0.70 0.22 1" friction="1.2 0.005 0.0001" />
+            <geom name="small_step_bevel_out" type="box" size="0.075 0.16 0.006" pos="0.25 0 0.000" euler="0 0.085 0" material="mat_step_brass_1" rgba="0.82 0.62 0.18 1" friction="1.2 0.005 0.0001" />
+            <geom name="low_obstacle_box" type="box" size="0.08 0.08 0.048" pos="0.34 0.24 0.048" material="mat_bollard_steel" rgba="0.32 0.45 0.68 1" />
         </body>
 
-        <!-- 9b: Mid-Field Static Occlusion Bollard at (0.52, 0.12) (Occludes the Human Ankle Tag when the human steps behind it) -->
-        <body name="lm_8_Occlusion_Bollard" pos="0.52 0.12 0">
-            <geom name="occlusion_bollard_post" type="cylinder" size="0.044 0.12" pos="0 0 0.12" rgba="0.32 0.45 0.68 1" />
-            <geom name="occlusion_bollard_cap" type="cylinder" size="0.048 0.018" pos="0 0 0.24" rgba="0.85 0.35 0.28 1" />
+        <!-- 9b: Mid-Field Static Occlusion Bollard at (0.52, -0.58, 0.001) -->
+        <body name="lm_8_Occlusion_Bollard" pos="0.52 -0.58 0.001">
+            <geom name="occlusion_bollard_post" type="cylinder" size="0.044 0.12" pos="0 0 0.12" material="mat_bollard_steel" rgba="0.32 0.45 0.68 1" />
+            <geom name="occlusion_bollard_cap" type="cylinder" size="0.048 0.018" pos="0 0 0.24" material="mat_bollard_cap" rgba="0.85 0.35 0.28 1" />
         </body>
 
-        <!-- 10: Dynamic Moving Human Lower-Limb Target + 3D Fiducial Ankle Tag (Mocap Body for 2.5D Ankle Tag & Occlusion Tracking) -->
-        <body name="dynamic_human_walker" mocap="true" pos="0.74 -0.06 0">
-            <geom name="dyn_leg_left" type="capsule" size="0.032 0.13" pos="0 0.045 0.15" rgba="0.98 0.28 0.12 1" contype="0" conaffinity="0" />
-            <geom name="dyn_leg_right" type="capsule" size="0.032 0.13" pos="0 -0.045 0.15" rgba="0.98 0.28 0.12 1" contype="0" conaffinity="0" />
-            <!-- High-Contrast Fiducial Ankle Tag strapped to the Human Ankle at z = 0.085 m -->
-            <geom name="ankle_tag_collar_r" type="cylinder" size="0.040 0.026" pos="0 -0.045 0.085" rgba="0.04 0.98 0.22 1" contype="0" conaffinity="0" />
-            <geom name="ankle_tag_collar_l" type="cylinder" size="0.040 0.026" pos="0 0.045 0.085" rgba="0.04 0.98 0.22 1" contype="0" conaffinity="0" />
-            <geom name="ankle_tag_plate_w" type="box" size="0.043 0.026 0.020" pos="-0.005 -0.045 0.085" rgba="0.98 0.98 0.98 1" contype="0" conaffinity="0" />
-            <geom name="ankle_tag_plate_b" type="box" size="0.045 0.014 0.012" pos="-0.007 -0.045 0.085" rgba="0.04 0.98 0.22 1" contype="0" conaffinity="0" />
-            <geom name="dyn_shoe_left" type="box" size="0.048 0.028 0.022" pos="0.015 0.045 0.022" rgba="0.98 0.88 0.15 1" contype="0" conaffinity="0" />
-            <geom name="dyn_shoe_right" type="box" size="0.048 0.028 0.022" pos="0.015 -0.045 0.022" rgba="0.98 0.88 0.15 1" contype="0" conaffinity="0" />
+        <!-- 10: Dynamic Moving Human Lower-Limb Target + 3D Fiducial Ankle Tag at (0.74, -0.76, 0.001) -->
+        <body name="dynamic_human_walker" mocap="true" pos="0.74 -0.76 0.001">
+            <geom name="dyn_leg_left" type="capsule" size="0.032 0.13" pos="0 0.045 0.15" material="mat_human_trouser" rgba="0.98 0.28 0.12 1" contype="0" conaffinity="0" />
+            <geom name="dyn_leg_right" type="capsule" size="0.032 0.13" pos="0 -0.045 0.15" material="mat_human_trouser" rgba="0.98 0.28 0.12 1" contype="0" conaffinity="0" />
+            <geom name="ankle_tag_collar_r" type="cylinder" size="0.040 0.026" pos="0 -0.045 0.085" material="mat_fiducial_neon_green" rgba="0.04 0.98 0.22 1" contype="0" conaffinity="0" />
+            <geom name="ankle_tag_collar_l" type="cylinder" size="0.040 0.026" pos="0 0.045 0.085" material="mat_fiducial_neon_green" rgba="0.04 0.98 0.22 1" contype="0" conaffinity="0" />
+            <geom name="ankle_tag_plate_w" type="box" size="0.043 0.026 0.020" pos="-0.005 -0.045 0.085" material="mat_ceramic_white" rgba="0.98 0.98 0.98 1" contype="0" conaffinity="0" />
+            <geom name="ankle_tag_plate_b" type="box" size="0.045 0.014 0.012" pos="-0.007 -0.045 0.085" material="mat_fiducial_neon_green" rgba="0.04 0.98 0.22 1" contype="0" conaffinity="0" />
+            <geom name="dyn_shoe_left" type="box" size="0.048 0.028 0.022" pos="0.015 0.045 0.022" material="mat_human_shoe" rgba="0.98 0.88 0.15 1" contype="0" conaffinity="0" />
+            <geom name="dyn_shoe_right" type="box" size="0.048 0.028 0.022" pos="0.015 -0.045 0.022" material="mat_human_shoe" rgba="0.98 0.88 0.15 1" contype="0" conaffinity="0" />
         </body>
     </worldbody>
+    <include file="robot_allcollisions.xml" />
     <keyframe>
-        <!-- STAND: hip_pitch / ankle ±22°. Trunk z puts the soles 1 mm above the floor. -->
+        <!-- STAND: hip_pitch / ankle ±22°. Centered at y = -0.70 m, z = 0.001 m (+0.139158 m trunk height). -->
         <key name="STAND" qpos="
-        0 0 0.139158 1 0 0 0
+        0 -0.70 0.140158 1 0 0 0
         0 -0.087266463 -0.38397244 -0.00494 0.38397244 0.34906585 0.34906585 0 0 0 0.087266463 0.38397244 0.00494 -0.38397244"
          ctrl="0 -0.087266463 -0.38397244 -0.00494 0.38397244 0.34906585 0.34906585 0 0 0 0.087266463 0.38397244 0.00494 -0.38397244"
         />
         <key name="SIT" qpos="
-        0 0 0.0984284 1 0 0 0
+        0 -0.70 0.0994284 1 0 0 0
         0 0 -0.5236 1.0472 0 0.5 1.6 0 0 0 0 0.5236 -1.0472 0"
          ctrl="0 0 -0.5236 1.0472 0 0.5 1.6 0 0 0 0 0.5236 -1.0472 0"
         />
         <key name="FOLD" qpos="
-        0 0 0.0716605 1 0 0 0
+        0 -0.70 0.0726605 1 0 0 0
         0 0 1.57 1.57 0 1 1 0 0 0 0 -1.57 -1.57 0"
          ctrl="0 0 1.57 1.57 0 1 1 0 0 0 0 -1.57 -1.57 0"
         />
-        <key name="INIT" qpos="0 0 0.129394 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0" ctrl="0 0 0 0 0 0 0 0 0 0 0 0 0 0"/>
+        <key name="INIT" qpos="0 -0.70 0.130394 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0" ctrl="0 0 0 0 0 0 0 0 0 0 0 0 0 0"/>
     </keyframe>
 </mujoco>

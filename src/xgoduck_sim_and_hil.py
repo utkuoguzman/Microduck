@@ -378,7 +378,12 @@ def build_xgoduck_mujoco_model(xml_path: Path | None = None) -> tuple[mujoco.MjM
     spec = mujoco.MjSpec.from_file(str(xml_path))
     # Configure collisions matching xgoduck_constants.py (XGODUCK_COLLISION + get_roulade_spec + uneven steps/ramps)
     for geom in spec.geoms:
-        if not geom.name:
+        if (
+            not geom.name
+            or geom.name.startswith("lr_")
+            or geom.name.startswith("vl53l0x_")
+            or geom.name.startswith("head_camera_")
+        ):
             geom.contype = 0
             geom.conaffinity = 0
         elif (
@@ -424,6 +429,7 @@ def build_xgoduck_mujoco_model(xml_path: Path | None = None) -> tuple[mujoco.MjM
         spec.add_exclude(bodyname1=b1, bodyname2=b2)
 
     model = spec.compile()
+    model.vis.headlight.active = 1
     model.opt.timestep = 0.004  # 250 Hz physics (2.5 steps per 100 Hz MCU tick, 5 steps per 50 Hz RL tick)
     model.opt.iterations = 30
     model.opt.ls_iterations = 50
@@ -444,6 +450,10 @@ def build_xgoduck_mujoco_model(xml_path: Path | None = None) -> tuple[mujoco.MjM
         vin_drop_gain=0.1,
         vin_min=7.0,
     )
+    if stand_key >= 0:
+        mujoco.mj_resetDataKeyframe(model, data, stand_key)
+    data.ctrl[:] = 0.0
+    mujoco.mj_forward(model, data)
     bam_ctrl.reset(data.qpos)
     return model, data, bam_ctrl
 
@@ -476,6 +486,9 @@ class MuJoCoXgoDuckBridge:
         self.started_monotonic = time.monotonic()
         self.trunk_body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "trunk_base")
         self.gyro_sensor_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SENSOR, "imu_ang_vel")
+        self.tof_sensor_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SENSOR, "vl53l0x_tof")
+        self.tof_site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, "tof")
+        self.last_tof_range_m: float = -1.0
         self.head_stabilizer_enabled = True
         self.head_stabilizer_stats: Dict[str, float] = {
             "voluntary_pitch_deg": 0.0,
@@ -508,6 +521,17 @@ class MuJoCoXgoDuckBridge:
                 print(f"[HIL USB Serial] Connected to ESP32 on {esp32_serial_port} @ {esp32_baud} baud")
             except Exception as exc:
                 print(f"[HIL USB Serial] Warning: could not open {esp32_serial_port}: {exc}")
+
+    def read_vl53l0x_tof_m(self) -> float:
+        """Read the physical VL53L0XV2 laser rangefinder mounted 2.0 cm left of `head_camera` in meters."""
+        if self.tof_sensor_id >= 0:
+            adr = int(self.model.sensor_adr[self.tof_sensor_id])
+            raw_d = float(self.data.sensordata[adr])
+            if 0.03 <= raw_d <= 2.00:
+                self.last_tof_range_m = raw_d
+                return raw_d
+        self.last_tof_range_m = -1.0
+        return -1.0
 
     def now_us(self) -> int:
         return int(round(self.data.time * 1e6)) & 0xFFFFFFFF
@@ -705,6 +729,9 @@ class MuJoCoXgoDuckBridge:
             if not enabled and self.ever_armed:
                 self.data.ctrl[:] = 0.0
             mujoco.mj_step(self.model, self.data)
+            if not (np.all(np.isfinite(self.data.qpos)) and np.all(np.isfinite(self.data.qvel))):
+                self.respawn_upright()
+                break
 
         # Read joint positions and velocities back in MOTOR_IDS order (degrees, deg/s)
         q_rad = self.data.qpos[self.bam.qpos_indexes]
@@ -814,15 +841,18 @@ class MuJoCoXgoDuckBridge:
 
     def respawn_upright(self) -> None:
         with self.lock:
-            saved_x = float(self.data.qpos[0])
-            saved_y = float(self.data.qpos[1])
+            saved_x = float(self.data.qpos[0]) if math.isfinite(float(self.data.qpos[0])) else 0.0
+            saved_y = float(self.data.qpos[1]) if math.isfinite(float(self.data.qpos[1])) else -0.70
             gw, gqx, gqy, gqz = self.data.qpos[3:7]
-            saved_yaw = math.atan2(2.0 * (gw * gqz + gqx * gqy), 1.0 - 2.0 * (gqy * gqy + gqz * gqz))
+            if all(math.isfinite(float(v)) for v in (gw, gqx, gqy, gqz)):
+                saved_yaw = math.atan2(2.0 * (gw * gqz + gqx * gqy), 1.0 - 2.0 * (gqy * gqy + gqz * gqz))
+            else:
+                saved_yaw = 0.0
             stand_key = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_KEY, "STAND")
             if stand_key >= 0:
                 mujoco.mj_resetDataKeyframe(self.model, self.data, stand_key)
-            self.data.qpos[0] = saved_x
-            self.data.qpos[1] = saved_y
+            self.data.qpos[0] = float(np.clip(saved_x, -1.35, 1.55))
+            self.data.qpos[1] = float(np.clip(saved_y, -1.85, 0.45))
             self.data.qpos[3] = math.cos(saved_yaw * 0.5)
             self.data.qpos[4] = 0.0
             self.data.qpos[5] = 0.0

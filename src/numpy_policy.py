@@ -10,25 +10,60 @@ is installed on the host PC.
 """
 from __future__ import annotations
 
+import ctypes
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
+import warnings
+
+warnings.filterwarnings("ignore", message=".*smallest subnormal.*")
+
 import numpy as np
+
+_BCM2835_MLP_LIB = None
+_BCM2835_SO_PATH = Path(__file__).resolve().parent / "c_dm_vlio" / "libmicroduck_dm_vlio.so"
+if os.name != "nt" and _BCM2835_SO_PATH.exists():
+    try:
+        _lib = ctypes.CDLL(str(_BCM2835_SO_PATH))
+        _lib.dm_vlio_enable_arm11_runfast.argtypes = []
+        _lib.dm_vlio_enable_arm11_runfast.restype = ctypes.c_uint32
+        _lib.dm_vlio_mlp_linear_elu_f32.argtypes = [
+            ctypes.POINTER(ctypes.c_float), ctypes.c_int,
+            ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float), ctypes.c_int,
+            ctypes.c_int, ctypes.c_float,
+            ctypes.POINTER(ctypes.c_float),
+        ]
+        _lib.dm_vlio_mlp_linear_elu_f32.restype = None
+        _lib.dm_vlio_enable_arm11_runfast()
+        _BCM2835_MLP_LIB = _lib
+    except Exception:
+        _BCM2835_MLP_LIB = None
 
 
 def _elu(x: np.ndarray, alpha: float = 1.0) -> np.ndarray:
-    return np.where(x > 0.0, x, alpha * (np.exp(np.clip(x, -80.0, 0.0)) - 1.0))
+    """In-place VFPv2-friendly ELU (only evaluates expf on negative entries, avoiding subnormal traps)."""
+    out = np.array(x, dtype=np.float32, copy=True)
+    neg_mask = out < 0.0
+    if np.any(neg_mask):
+        out[neg_mask] = np.float32(alpha) * (np.exp(np.clip(out[neg_mask], np.float32(-20.0), np.float32(0.0))) - np.float32(1.0))
+    return out
 
 
 class NumpyMlpGraph:
-    """Executes an exported sequential ONNX MLP (including observation normalization) in pure NumPy."""
+    """Executes an exported sequential ONNX MLP (including observation normalization) in pure NumPy or C++ BCM2835."""
 
     def __init__(self, ops: List[dict], metadata: dict[str, str], input_dim: int, output_dim: int):
         self.ops = ops
         self.metadata = metadata
         self.input_dim = int(input_dim)
         self.output_dim = int(output_dim)
+        for op in self.ops:
+            if op["type"] == "Linear":
+                op["W"] = np.ascontiguousarray(op["W"], dtype=np.float32)
+                if "b" in op:
+                    op["b"] = np.ascontiguousarray(op["b"], dtype=np.float32)
 
     @classmethod
     def from_npz(cls, npz_path: str | Path) -> "NumpyMlpGraph":

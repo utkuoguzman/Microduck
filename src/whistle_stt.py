@@ -19,18 +19,39 @@ Why this architecture is awesome:
 """
 from __future__ import annotations
 
+import ctypes
 import io
+import math
+import os
 import sys
 import tempfile
 import time
 import wave
 from pathlib import Path
 from typing import List, Optional, Tuple
+import warnings
+
+warnings.filterwarnings("ignore", message=".*smallest subnormal.*")
 
 import numpy as np
 
 SUITE_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SUITE_DIR.parent
+_BCM2835_AUDIO_LIB = None
+_BCM2835_SO_PATH = SUITE_DIR / "c_dm_vlio" / "libmicroduck_dm_vlio.so"
+if os.name != "nt" and _BCM2835_SO_PATH.exists():
+    try:
+        _lib = ctypes.CDLL(str(_BCM2835_SO_PATH))
+        _lib.dm_vlio_enable_arm11_runfast.argtypes = []
+        _lib.dm_vlio_enable_arm11_runfast.restype = ctypes.c_uint32
+        _lib.dm_vlio_audio_rms_and_gate_f32.argtypes = [
+            ctypes.POINTER(ctypes.c_float), ctypes.c_int, ctypes.POINTER(ctypes.c_float)
+        ]
+        _lib.dm_vlio_audio_rms_and_gate_f32.restype = None
+        _lib.dm_vlio_enable_arm11_runfast()
+        _BCM2835_AUDIO_LIB = _lib
+    except Exception:
+        _BCM2835_AUDIO_LIB = None
 WHISTLE_REPO_TOOLS = ROOT_DIR / "tools" / "whistle_tools"
 if not WHISTLE_REPO_TOOLS.is_dir():
     WHISTLE_REPO_TOOLS = ROOT_DIR / "vendor" / "whistle-esp32" / "tools"
@@ -199,11 +220,21 @@ class WhistleSpeechToText:
             raise RuntimeError("Whistle S2T model is not loaded")
 
         t0 = time.perf_counter()
-        audio_16k = np.asarray(audio_16k, dtype=np.float32).reshape(-1)
+        audio_16k = np.ascontiguousarray(audio_16k, dtype=np.float32).reshape(-1)
 
-        # Noise gate check (from whistle-esp32 README: avoid transcribing pure silence as 'Thank you.')
-        rms = float(np.sqrt(np.mean(audio_16k**2))) if len(audio_16k) > 0 else 0.0
-        peak = float(np.max(np.abs(audio_16k))) if len(audio_16k) > 0 else 0.0
+        # Noise gate check (uses BCM2835 VFPv2 RunFast + PLD single-pass C++ kernel when loaded)
+        if _BCM2835_AUDIO_LIB is not None and len(audio_16k) > 0:
+            rp = np.zeros(2, dtype=np.float32)
+            _BCM2835_AUDIO_LIB.dm_vlio_audio_rms_and_gate_f32(
+                audio_16k.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                int(len(audio_16k)),
+                rp.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            )
+            rms = float(rp[0])
+            peak = float(rp[1])
+        else:
+            rms = float(math.sqrt(float(np.dot(audio_16k, audio_16k)) / len(audio_16k))) if len(audio_16k) > 0 else 0.0
+            peak = float(max(abs(float(audio_16k.min())), abs(float(audio_16k.max())))) if len(audio_16k) > 0 else 0.0
         if len(audio_16k) < 1600 or peak < 0.005:
             return {
                 "ok": False,

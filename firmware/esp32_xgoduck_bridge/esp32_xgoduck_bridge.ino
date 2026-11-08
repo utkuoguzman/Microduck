@@ -39,23 +39,25 @@ static const uint32_t HOST_BAUD  = 921600;   // USB-C / UART0 to Raspberry Pi Ze
 static const uint32_t SERVO_BAUD = 1000000;  // 1 Mbps for Feetech 1910 (HD-1910M) bus (80 MHz / 80 = 0.00% error)
 
 #if defined(CONFIG_IDF_TARGET_ESP32C3) || defined(CONFIG_IDF_TARGET_ESP32H2)
-  // [PRIMARY TARGET] ESP32-C3 SuperMini (ESP32-C3FN4):
+  // [PRIMARY TARGET] ESP32-C3 Mini / ESP32-C3 SuperMini (ESP32-C3FN4):
   //   - Native USB Serial/JTAG (`Serial` on GPIO18/19): USB-C to PC (or Pi Zero USB OTG `/dev/ttyACM0`)
   //   - Hardware UART0 (`Serial0` on GPIO20 RX / GPIO21 TX): 921,600 baud to Pi Zero W (GPIO14 TXD / GPIO15 RXD)
   //   - Hardware UART1 (`Serial1` on GPIO5 RX / GPIO4 TX): 1,000,000 baud to 15x Feetech HD-1910M Bus
-  //   - Hardware I2C (`GPIO8 SDA` / `GPIO9 SCL`): 400 kHz to QMI8658A / MPU6050 Trunk IMU
+  //   - Hardware I2C (`GPIO8 SDA` / `GPIO9 SCL` on C3 SuperMini, or `GPIO8 SDA` / `GPIO10 SCL` on Wemos/LOLIN C3 Mini):
+  //     Auto-probed at boot so both C3 Mini board pinouts work out-of-the-box without changing code!
   //   - Battery ADC (`GPIO0 / ADC1_CH0`): 2S1P 18650 Li-Ion sense via R4=30k / R5=10k divider (4:1 ratio)
   #define ServoSerial Serial1
   #define HAS_DEDICATED_PI_UART 1
   #define PiSerial Serial0
-  static const int PI_RX_PIN     = 20;       // C3 RX0 (GPIO20) <- Pi Zero W Pin 8  (GPIO14 / TXD0)
-  static const int PI_TX_PIN     = 21;       // C3 TX0 (GPIO21) -> Pi Zero W Pin 10 (GPIO15 / RXD0)
-  static const int SERVO_RX_PIN  = 5;        // UART1 RX (GPIO5) <- Feetech DATA line
-  static const int SERVO_TX_PIN  = 4;        // UART1 TX (GPIO4) -> 1kOhm series resistor -> Feetech DATA line
-  static const int SERVO_DIR_PIN = -1;       // -1 = 2-resistor (1k + 10k to 3.3V) half-duplex (or set to 3 for 74LVC1G126 OE)
-  static const int I2C_SDA_PIN   = 8;        // I2C SDA (GPIO8, pulled HIGH to 3.3V -> valid boot strap)
-  static const int I2C_SCL_PIN   = 9;        // I2C SCL (GPIO9, pulled HIGH to 3.3V -> valid boot strap)
-  static const int VBAT_ADC_PIN  = 0;        // GPIO0 (ADC1_CH0) <- R4(30k)/R5(10k) 2S1P 18650 sense
+  static const int PI_RX_PIN       = 20;     // C3 RX0 (GPIO20) <- Pi Zero W Pin 8  (GPIO14 / TXD0)
+  static const int PI_TX_PIN       = 21;     // C3 TX0 (GPIO21) -> Pi Zero W Pin 10 (GPIO15 / RXD0)
+  static const int SERVO_RX_PIN    = 5;      // UART1 RX (GPIO5) <- Feetech DATA line
+  static const int SERVO_TX_PIN    = 4;      // UART1 TX (GPIO4) -> 1kOhm series resistor -> Feetech DATA line
+  static const int SERVO_DIR_PIN   = -1;     // -1 = 2-resistor (1k + 10k to 3.3V) half-duplex (or set to 3 for 74LVC1G126 OE)
+  static const int I2C_SDA_PIN     = 8;      // I2C SDA (GPIO8 on both C3 SuperMini and Wemos/LOLIN C3 Mini)
+  static const int I2C_SCL_PIN     = 9;      // I2C SCL primary (GPIO9 on C3 SuperMini)
+  static const int I2C_SCL_ALT_PIN = 10;     // I2C SCL fallback (GPIO10 on Wemos/LOLIN C3 Mini outer header)
+  static const int VBAT_ADC_PIN    = 0;      // GPIO0 (ADC1_CH0) <- R4(30k)/R5(10k) 2S1P 18650 sense
 #elif defined(CONFIG_IDF_TARGET_ESP32S2)
   // Wemos / LOLIN S2 Mini (ESP32-S2FN4R2): Native USB CDC (Serial) + UART0 (Serial0 for Pi) + UART1 (Serial1 for Servos)
   #define ServoSerial Serial1
@@ -225,8 +227,9 @@ static bool i2cReadRegs(uint8_t addr, uint8_t reg, uint8_t *buf, uint8_t len) {
   return true;
 }
 
-static void initImuSensor() {
-  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, 400000);
+static bool probeImuOnBus(int sdaPin, int sclPin) {
+  Wire.end();
+  Wire.begin(sdaPin, sclPin, 400000);
   delay(20);
 
   // 1. Probe QMI8658 (0x6A, 0x6B)
@@ -245,7 +248,7 @@ static void initImuSensor() {
       i2cWriteReg(imuI2cAddr, 0x06, 0x00);
       i2cWriteReg(imuI2cAddr, 0x08, 0x03);
       imuOk = true;
-      return;
+      return true;
     }
   }
 
@@ -260,10 +263,22 @@ static void initImuSensor() {
       i2cWriteReg(imuI2cAddr, 0x1C, 0x00); // +/- 2g (16384 LSB/g)
       i2cWriteReg(imuI2cAddr, 0x1B, 0x10); // +/- 1000 dps (32.8 LSB/dps)
       imuOk = true;
-      return;
+      return true;
     }
   }
+  return false;
+}
 
+static void initImuSensor() {
+  if (probeImuOnBus(I2C_SDA_PIN, I2C_SCL_PIN)) {
+    return;
+  }
+#if defined(CONFIG_IDF_TARGET_ESP32C3) || defined(CONFIG_IDF_TARGET_ESP32H2)
+  // Wemos / LOLIN ESP32-C3 Mini exposes GPIO8 (SDA) and GPIO10 (SCL) on its 16-pin outer header
+  if (probeImuOnBus(I2C_SDA_PIN, I2C_SCL_ALT_PIN)) {
+    return;
+  }
+#endif
   activeImu = IMU_NONE;
 }
 

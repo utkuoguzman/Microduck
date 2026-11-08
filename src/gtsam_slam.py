@@ -389,16 +389,16 @@ class MicroduckLeggedEstimator:
         }
 
 
-# Default virtual room landmarks around the duck in MuJoCo (table legs, charging dock, ArUco beacons)
+# Default virtual room landmarks around the duck in MuJoCo living room (centered around y = -0.70 m)
 DEFAULT_WORLD_LANDMARKS: Dict[int, Tuple[float, float, str]] = {
-    0: (0.85, 0.55, "ArUco_Dock_0"),
-    1: (0.90, -0.55, "ArUco_Gate_1"),
-    2: (0.05, 0.80, "ToF_Pillar_L"),
-    3: (0.05, -0.80, "ToF_Pillar_R"),
-    4: (-0.80, 0.55, "Corner_Post_BL"),
-    5: (-0.80, -0.55, "Corner_Post_BR"),
-    6: (1.45, 0.00, "Soccer_Goal_Center"),
-    7: (-1.30, 0.00, "Rear_Beacon"),
+    0: (0.85, -0.15, "ArUco_Dock_0"),
+    1: (0.90, -1.25, "ArUco_Gate_1"),
+    2: (0.05, 0.10, "ToF_Pillar_L"),
+    3: (0.05, -1.50, "ToF_Pillar_R"),
+    4: (-0.80, -0.15, "Corner_Post_BL"),
+    5: (-0.80, -1.25, "Corner_Post_BR"),
+    6: (1.45, -0.70, "Soccer_Goal_Center"),
+    7: (-1.30, -0.70, "Rear_Beacon"),
 }
 
 
@@ -455,8 +455,8 @@ class MicroduckDMVIO:
         pts: List[Tuple[float, float, float, float]] = []
         # 1. Floor checkerboard corners & high-gradient edges (`z = 0.005 m`)
         for gx in np.linspace(-1.4, 1.6, 8):
-            for gy in np.linspace(-1.2, 1.2, 7):
-                if abs(gx) < 0.15 and abs(gy) < 0.15:
+            for gy in np.linspace(-1.9, 0.5, 7):
+                if abs(gx) < 0.15 and abs(gy + 0.70) < 0.15:
                     continue
                 pts.append((float(gx), float(gy), 0.01, float(self.rng.uniform(35.0, 85.0))))
         # 2. Elevated features on the 8 room landmarks (`z = 0.08 .. 0.32 m`)
