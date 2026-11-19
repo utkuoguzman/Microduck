@@ -8,3 +8,5 @@ ERROR Sun Nov  8 01:42:01 2026: Only one read request is supported for now.
 
 ERROR Sun Nov  8 01:42:26 2026: Unsupported pixel format: 5
 
+ERROR Sun Nov  8 18:38:52 2026: Offscreen mode expects RGB buffer of size 2874000
+

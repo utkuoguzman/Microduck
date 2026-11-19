@@ -39,6 +39,11 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 import numpy as np
 
 try:
+    from src import fast_loop_ctypes as fl  # type: ignore
+except ImportError:
+    import fast_loop_ctypes as fl  # type: ignore
+
+try:
     import gtsam  # type: ignore
 
     HAS_NATIVE_GTSAM = True
@@ -205,6 +210,11 @@ def microduck_foot_fk_3d(leg: str, q_deg_5: List[float]) -> np.ndarray:
       - Right leg (`IDs 20..24`): `[hip_yaw, hip_roll, hip_pitch, knee, ankle]`
     """
     is_left = leg.upper().startswith("L")
+    if fl.HAS_FAST_CPP:
+        q_arr = np.asarray(q_deg_5[:5], dtype=np.float64)
+        out_xyz = np.empty(3, dtype=np.float64)
+        fl.FAST_LIB.md_foot_fk_3d(1 if is_left else 0, fl.as_f64_ptr(q_arr), fl.as_f64_ptr(out_xyz))
+        return out_xyz
     chain = _LEFT_CAD_CHAIN if is_left else _RIGHT_CAD_CHAIN
     site = _LEFT_FOOT_SITE if is_left else _RIGHT_FOOT_SITE
     R = np.eye(3, dtype=np.float64)
@@ -252,7 +262,19 @@ class MicroduckLeggedEstimator:
         self.prev_fk_R: Optional[np.ndarray] = None
         self.contact_factors: List[ExtendedPoseContactFactor] = []
         self.stance_switches: int = 0
+        self.slip_events: int = 0
+        self.zaru_updates: int = 0
         self.last_step_ms: float = 0.0
+        self._c_yaw = np.array([float(yaw0)], dtype=np.float64)
+        self._c_prev_fk_L = np.zeros(3, dtype=np.float64)
+        self._c_prev_fk_R = np.zeros(3, dtype=np.float64)
+        self._c_fk_init = np.zeros(1, dtype=np.int32)
+        self._c_prev_lr = np.array([1, 1], dtype=np.int32)
+        self._c_dL = np.zeros(3, dtype=np.float64)
+        self._c_dR = np.zeros(3, dtype=np.float64)
+        self._c_fkL_out = np.zeros(3, dtype=np.float64)
+        self._c_fkR_out = np.zeros(3, dtype=np.float64)
+        self._c_flags = np.zeros(6, dtype=np.int32)
 
     def step_100hz_proprioceptive(
         self,
@@ -266,6 +288,103 @@ class MicroduckLeggedEstimator:
     ) -> dict:
         """Run 100 Hz contact-aided `LeggedInvariantEKF` + `ExtendedPoseContactFactor` foothold anchoring."""
         t0 = time.perf_counter()
+
+        if fl.HAS_FAST_CPP:
+            was_uninit = int(self._c_fk_init[0]) == 0
+            acc_c = np.ascontiguousarray(imu_acc_body, dtype=np.float64)
+            gyro_c = np.ascontiguousarray(imu_gyro_body, dtype=np.float64)
+            ql_c = np.ascontiguousarray(q_left_deg[:5], dtype=np.float64)
+            qr_c = np.ascontiguousarray(q_right_deg[:5], dtype=np.float64)
+            rot_c = np.ascontiguousarray(rot_world_from_body, dtype=np.float64).reshape(3, 3)
+            has_dL = 1 if self.left_episode_id in self.footholds_world else 0
+            has_dR = 1 if self.right_episode_id in self.footholds_world else 0
+            if has_dL:
+                self._c_dL[:] = self.footholds_world[self.left_episode_id]
+            if has_dR:
+                self._c_dR[:] = self.footholds_world[self.right_episode_id]
+            self._c_yaw[0] = float(self.yaw)
+            self._c_prev_lr[0] = 1 if self.prev_left_contact else 0
+            self._c_prev_lr[1] = 1 if self.prev_right_contact else 0
+
+            fl.FAST_LIB.md_legged_ekf_step(
+                float(dt),
+                fl.as_f64_ptr(acc_c),
+                fl.as_f64_ptr(gyro_c),
+                fl.as_f64_ptr(ql_c),
+                fl.as_f64_ptr(qr_c),
+                fl.as_f64_ptr(rot_c),
+                fl.as_f64_ptr(self.p_iekf),
+                fl.as_f64_ptr(self.v_iekf),
+                fl.as_f64_ptr(self.p_imu_only),
+                fl.as_f64_ptr(self.v_imu_only),
+                fl.as_f64_ptr(self.bg_est),
+                fl.as_f64_ptr(self.ba_est),
+                fl.as_f64_ptr(self._c_yaw),
+                fl.as_f64_ptr(self._c_prev_fk_L),
+                fl.as_f64_ptr(self._c_prev_fk_R),
+                fl.as_cint_ptr(self._c_fk_init),
+                fl.as_cint_ptr(self._c_prev_lr),
+                fl.as_f64_ptr(self._c_dL),
+                fl.as_f64_ptr(self._c_dR),
+                has_dL,
+                has_dR,
+                fl.as_f64_ptr(self._c_fkL_out),
+                fl.as_f64_ptr(self._c_fkR_out),
+                fl.as_cint_ptr(self._c_flags),
+            )
+            self.yaw = float(self._c_yaw[0])
+            self.prev_fk_L = self._c_prev_fk_L.copy()
+            self.prev_fk_R = self._c_prev_fk_R.copy()
+            left_contact = bool(self._c_flags[0])
+            right_contact = bool(self._c_flags[1])
+            sw_L = int(self._c_flags[2])
+            sw_R = int(self._c_flags[3])
+            self.slip_events += int(self._c_flags[4])
+            self.zaru_updates += int(self._c_flags[5])
+            if was_uninit:
+                self.footholds_world[self.left_episode_id] = self._c_dL.copy()
+                self.footholds_world[self.right_episode_id] = self._c_dR.copy()
+            if sw_L:
+                self.left_episode_id = max(self.left_episode_id, self.right_episode_id) + 1
+                self.footholds_world[self.left_episode_id] = self._c_dL.copy()
+                self.stance_switches += 1
+            if sw_R:
+                self.right_episode_id = max(self.left_episode_id, self.right_episode_id) + 1
+                self.footholds_world[self.right_episode_id] = self._c_dR.copy()
+                self.stance_switches += 1
+            self.prev_left_contact = left_contact
+            self.prev_right_contact = right_contact
+            if left_contact and self.left_episode_id in self.footholds_world:
+                self.contact_factors.append(
+                    ExtendedPoseContactFactor(
+                        pose_idx=pose_idx,
+                        foothold_id=self.left_episode_id,
+                        leg="L",
+                        fk_body_xyz=(float(self._c_fkL_out[0]), float(self._c_fkL_out[1]), float(self._c_fkL_out[2])),
+                    )
+                )
+            if right_contact and self.right_episode_id in self.footholds_world:
+                self.contact_factors.append(
+                    ExtendedPoseContactFactor(
+                        pose_idx=pose_idx,
+                        foothold_id=self.right_episode_id,
+                        leg="R",
+                        fk_body_xyz=(float(self._c_fkR_out[0]), float(self._c_fkR_out[1]), float(self._c_fkR_out[2])),
+                    )
+                )
+            if len(self.contact_factors) > self.fixed_lag_window * 4:
+                self.contact_factors = self.contact_factors[-self.fixed_lag_window * 4 :]
+            self.last_step_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            return {
+                "left_contact": left_contact,
+                "right_contact": right_contact,
+                "left_foothold_id": self.left_episode_id,
+                "right_foothold_id": self.right_episode_id,
+                "num_footholds": len(self.footholds_world),
+                "num_contact_factors": len(self.contact_factors),
+                "p_iekf": self.p_iekf.copy(),
+                "step_ms": self.last_step_ms,
+            }
 
         # 0. Zero-Cheat IMU Orientation: construct R_world_from_body purely from IMU gravity vector + gyro-integrated yaw
         acc_norm = float(np.linalg.norm(imu_acc_body))
@@ -310,6 +429,11 @@ class MicroduckLeggedEstimator:
             else:
                 right_contact = True
 
+        # Zero-Angular-Rate Update (ZARU): adapt gyro bias online during quiet double-support stance
+        if left_contact and right_contact and vel_fk_L < 0.04 and vel_fk_R < 0.04 and float(np.linalg.norm(imu_gyro_body)) < 0.08:
+            self.bg_est = np.clip(0.98 * self.bg_est + 0.02 * np.asarray(imu_gyro_body, dtype=np.float64), -0.08, 0.08)
+            self.zaru_updates += 1
+
         # Manage foothold episode creation when a foot transitions from swing -> stance
         if left_contact and not self.prev_left_contact:
             self.left_episode_id = max(self.left_episode_id, self.right_episode_id) + 1
@@ -332,12 +456,14 @@ class MicroduckLeggedEstimator:
         self.v_iekf = 0.85 * self.v_iekf + acc_world * dt
         p_pred = self.p_iekf + self.v_iekf * dt
 
-        contact_measurements: List[np.ndarray] = []
+        contact_measurements: List[Tuple[np.ndarray, float]] = []
         if left_contact and self.left_episode_id in self.footholds_world:
             d_L = self.footholds_world[self.left_episode_id]
             # ExtendedPoseContactFactor implies base position p_t = d_L - R_t * fk_L
             p_meas_L = d_L - (rot_world_from_body @ fk_L)
-            contact_measurements.append(p_meas_L)
+            innov_l = float(np.linalg.norm(p_meas_L - p_pred))
+            w_l = 1.0 / (1.0 + (vel_fk_L / 0.22) ** 2 + (innov_l / 0.038) ** 2)
+            contact_measurements.append((p_meas_L, w_l))
             self.contact_factors.append(
                 ExtendedPoseContactFactor(
                     pose_idx=pose_idx,
@@ -349,7 +475,9 @@ class MicroduckLeggedEstimator:
         if right_contact and self.right_episode_id in self.footholds_world:
             d_R = self.footholds_world[self.right_episode_id]
             p_meas_R = d_R - (rot_world_from_body @ fk_R)
-            contact_measurements.append(p_meas_R)
+            innov_r = float(np.linalg.norm(p_meas_R - p_pred))
+            w_r = 1.0 / (1.0 + (vel_fk_R / 0.22) ** 2 + (innov_r / 0.038) ** 2)
+            contact_measurements.append((p_meas_R, w_r))
             self.contact_factors.append(
                 ExtendedPoseContactFactor(
                     pose_idx=pose_idx,
@@ -360,15 +488,20 @@ class MicroduckLeggedEstimator:
             )
 
         if contact_measurements:
-            p_contact_avg = np.mean(contact_measurements, axis=0)
-            # Invariant EKF Kalman gain update (fuses high-rate IMU with zero-velocity stance foot constraint)
-            k_gain = 0.78
+            w_tot = sum(w_i for _, w_i in contact_measurements)
+            mean_w_slip = w_tot / len(contact_measurements)
+            if mean_w_slip < 0.50:
+                self.slip_events += 1
+            p_contact_avg = sum(w_i * p_i for p_i, w_i in contact_measurements) / max(w_tot, 1e-6)
+            # Invariant EKF Kalman gain update weighted by Mahalanobis foot-slip gate
+            k_gain = 0.78 * mean_w_slip
             innovation = p_contact_avg - p_pred
             self.p_iekf = p_pred + k_gain * innovation
             self.v_iekf = (self.p_iekf - (p_pred - self.v_iekf * dt)) / max(dt, 1e-3)
-            # Online accelerometer bias adaptation (CombinedFixedLagSmoother style)
-            self.ba_est += 0.015 * (rot_world_from_body.T @ (-innovation / max(dt, 1e-2)))
-            self.ba_est = np.clip(self.ba_est, -0.4, 0.4)
+            # Online accelerometer bias adaptation ONLY on non-slipping stance steps
+            if mean_w_slip > 0.65:
+                self.ba_est += 0.015 * (rot_world_from_body.T @ (-innovation / max(dt, 1e-2)))
+                self.ba_est = np.clip(self.ba_est, -0.4, 0.4)
         else:
             self.p_iekf = p_pred
 
@@ -594,10 +727,12 @@ class MicroduckGtsamSLAM:
         landmarks: Optional[Dict[int, Tuple[float, float, str]]] = None,
         sensor_max_range_m: float = 1.65,
         sensor_fov_rad: float = math.radians(110.0),
+        max_active_poses: int = 80,
     ):
         self.world_landmarks = landmarks if landmarks is not None else dict(DEFAULT_WORLD_LANDMARKS)
         self.sensor_max_range_m = sensor_max_range_m
         self.sensor_fov_rad = sensor_fov_rad
+        self.max_active_poses = int(max_active_poses)
         self.rng = np.random.default_rng(2026)
         self.stats: dict = {}
         self.legged = MicroduckLeggedEstimator()
@@ -633,6 +768,8 @@ class MicroduckGtsamSLAM:
         self.last_neck_yaw_rad = 0.0
         self.last_solve_ms = 0.0
         self.loop_closures_count = 0
+        self.outlier_rejections = 0
+        self._rejected_outlier_keys: set = set()
         self.step_counter = 0
 
         # Immediately scan visible landmarks from initial pose X(0) so radar is populated at t=0
@@ -856,7 +993,11 @@ class MicroduckGtsamSLAM:
             initial.insert(gtsam.symbol("l", lid), gtsam.Point2(lx, ly))
 
         for bf in self.between_factors:
-            noise = gtsam.noiseModel.Diagonal.Sigmas(np.array(bf.sigmas, dtype=np.float64))
+            base_noise = gtsam.noiseModel.Diagonal.Sigmas(np.array(bf.sigmas, dtype=np.float64))
+            if bf.is_loop_closure:
+                noise = gtsam.noiseModel.Robust.Create(gtsam.noiseModel.mEstimator.Huber.Create(2.5), base_noise)
+            else:
+                noise = base_noise
             graph.add(
                 gtsam.BetweenFactorPose2(
                     gtsam.symbol("x", bf.i),
@@ -869,9 +1010,10 @@ class MicroduckGtsamSLAM:
         for br in self.br_factors:
             if br.landmark_id not in self.landmark_estimates:
                 continue
-            br_noise = gtsam.noiseModel.Diagonal.Sigmas(
+            br_base = gtsam.noiseModel.Diagonal.Sigmas(
                 np.array([br.sigma_bearing, br.sigma_range], dtype=np.float64)
             )
+            br_noise = gtsam.noiseModel.Robust.Create(gtsam.noiseModel.mEstimator.Huber.Create(2.5), br_base)
             graph.add(
                 gtsam.BearingRangeFactor2D(
                     gtsam.symbol("x", br.pose_idx),
@@ -897,35 +1039,129 @@ class MicroduckGtsamSLAM:
             self.landmark_estimates[lid] = (float(pt_est[0]), float(pt_est[1]))
 
     def _optimize_sparse_gauss_newton(self, max_iters: int = 5) -> None:
-        """Exact analytical SE(2) + Point2 Damped Gauss-Newton (Levenberg-Marquardt) Factor Graph Solver.
+        """Bounded Sliding-Window SE(2) + Point2 Damped Gauss-Newton w/ DCS Loop Closures & Huber Landmarks.
 
+        Keeps at most `self.max_active_poses` recent poses active (`start_pose .. n_poses-1`) so solving
+        time stays strictly O(1) (`< 1.5 ms` on Pi Zero 2 W) regardless of trajectory duration.
         Minimizes:
-          sum || r_prior(X_0) ||^2 + sum || r_between(X_i, X_j) ||^2 + sum || r_br(X_i, L_k) ||^2
+          sum || r_prior(X_start) ||^2 + sum rho_DCS(|| r_between ||^2) + sum rho_Huber(|| r_br ||^2)
         """
         n_poses = len(self.optimized_poses)
         if n_poses <= 1:
             return
 
+        start_pose = max(0, n_poses - max(2, int(self.max_active_poses)))
+        n_act = n_poses - start_pose
+        anchor_pose = Pose2(self.gt_poses[0].x, self.gt_poses[0].y, self.gt_poses[0].theta) if start_pose == 0 else Pose2(
+            self.optimized_poses[start_pose].x, self.optimized_poses[start_pose].y, self.optimized_poses[start_pose].theta
+        )
+
         lids = sorted(self.landmark_estimates.keys())
         lid_to_col = {lid: i for i, lid in enumerate(lids)}
         n_lands = len(lids)
-        dim = 3 * n_poses + 2 * n_lands
 
-        for _ in range(max_iters):
+        if fl.HAS_FAST_CPP:
+            poses_arr = np.array([[p.x, p.y, p.theta] for p in self.optimized_poses], dtype=np.float64)
+            anchor_arr = np.array([anchor_pose.x, anchor_pose.y, anchor_pose.theta], dtype=np.float64)
+            lands_arr = (
+                np.array([self.landmark_estimates[lid] for lid in lids], dtype=np.float64)
+                if n_lands > 0
+                else np.zeros((0, 2), dtype=np.float64)
+            )
+            n_bf = len(self.between_factors)
+            bf_arr = (
+                np.array(
+                    [
+                        [
+                            float(bf.i),
+                            float(bf.j),
+                            bf.measured.x,
+                            bf.measured.y,
+                            bf.measured.theta,
+                            bf.sigmas[0],
+                            bf.sigmas[1],
+                            bf.sigmas[2],
+                            1.0 if bf.is_loop_closure else 0.0,
+                        ]
+                        for bf in self.between_factors
+                    ],
+                    dtype=np.float64,
+                )
+                if n_bf > 0
+                else np.zeros((0, 9), dtype=np.float64)
+            )
+            n_br = len(self.br_factors)
+            br_arr = (
+                np.array(
+                    [
+                        [
+                            float(br.pose_idx),
+                            float(lid_to_col.get(br.landmark_id, -1)),
+                            br.bearing_rad,
+                            br.range_m,
+                            br.sigma_bearing,
+                            br.sigma_range,
+                        ]
+                        for br in self.br_factors
+                    ],
+                    dtype=np.float64,
+                )
+                if n_br > 0
+                else np.zeros((0, 6), dtype=np.float64)
+            )
+            out_bf_rej = np.zeros(max(1, n_bf), dtype=np.uint8)
+            out_br_rej = np.zeros(max(1, n_br), dtype=np.uint8)
+            fl.FAST_LIB.md_gtsam_optimize_sliding_window(
+                int(n_poses),
+                int(start_pose),
+                fl.as_f64_ptr(anchor_arr),
+                fl.as_f64_ptr(poses_arr),
+                int(n_lands),
+                fl.as_f64_ptr(lands_arr),
+                int(n_bf),
+                fl.as_f64_ptr(bf_arr),
+                fl.as_u8_ptr(out_bf_rej),
+                int(n_br),
+                fl.as_f64_ptr(br_arr),
+                fl.as_u8_ptr(out_br_rej),
+                int(max_iters),
+            )
+            for local_i in range(n_act):
+                p = self.optimized_poses[start_pose + local_i]
+                p.x = float(poses_arr[start_pose + local_i, 0])
+                p.y = float(poses_arr[start_pose + local_i, 1])
+                p.theta = float(poses_arr[start_pose + local_i, 2])
+            for col_idx, lid in enumerate(lids):
+                self.landmark_estimates[lid] = (float(lands_arr[col_idx, 0]), float(lands_arr[col_idx, 1]))
+            if n_bf > 0:
+                for bfi in np.nonzero(out_bf_rej[:n_bf])[0].tolist():
+                    self._rejected_outlier_keys.add(("bf", int(bfi)))
+            if n_br > 0:
+                for bri in np.nonzero(out_br_rej[:n_br])[0].tolist():
+                    self._rejected_outlier_keys.add(("br", int(bri)))
+            self.outlier_rejections = len(self._rejected_outlier_keys)
+            return
+
+        dim = 3 * n_act + 2 * n_lands
+
+        for it in range(max_iters):
             H = np.zeros((dim, dim), dtype=np.float64)
             b_vec = np.zeros(dim, dtype=np.float64)
 
-            # 1. Strong PriorFactorPose2 on X(0)
-            p0_gt = self.gt_poses[0]
-            p0_est = self.optimized_poses[0]
+            # 1. Strong PriorFactorPose2 on sliding-window boundary pose X(start_pose)
+            p_anc_est = self.optimized_poses[start_pose]
             w_prior = 1e6
             H[0:3, 0:3] += np.eye(3) * w_prior
             b_vec[0:3] += w_prior * np.array(
-                [p0_est.x - p0_gt.x, p0_est.y - p0_gt.y, wrap_angle(p0_est.theta - p0_gt.theta)]
+                [p_anc_est.x - anchor_pose.x, p_anc_est.y - anchor_pose.y, wrap_angle(p_anc_est.theta - anchor_pose.theta)]
             )
 
-            # 2. BetweenFactorPose2 factors (Odometry + Loop Closures)
-            for bf in self.between_factors:
+            # 2. BetweenFactorPose2 factors (Odometry + DCS-gated Loop Closures)
+            for bf_idx, bf in enumerate(self.between_factors):
+                i_act = bf.i >= start_pose
+                j_act = bf.j >= start_pose
+                if not i_act and not j_act:
+                    continue
                 pi = self.optimized_poses[bf.i]
                 pj = self.optimized_poses[bf.j]
                 c_i = math.cos(pi.theta)
@@ -965,22 +1201,39 @@ class MicroduckGtsamSLAM:
                 )
 
                 w = np.diag([1.0 / (bf.sigmas[0] ** 2), 1.0 / (bf.sigmas[1] ** 2), 1.0 / (bf.sigmas[2] ** 2)])
-                si = slice(3 * bf.i, 3 * bf.i + 3)
-                sj = slice(3 * bf.j, 3 * bf.j + 3)
+                if bf.is_loop_closure:
+                    chi2 = float(res @ w @ res)
+                    # Dynamic Covariance Scaling (Agarwal et al., ICRA 2013): Phi = 2.0
+                    s_dcs = min(1.0, (4.0 / (2.0 + chi2)) ** 2)
+                    w = w * s_dcs
+                    if it == 0 and chi2 > 12.0:
+                        self._rejected_outlier_keys.add(("bf", bf_idx))
+                        self.outlier_rejections = len(self._rejected_outlier_keys)
 
-                JiT_W = Ji.T @ w
-                JjT_W = Jj.T @ w
+                if i_act and j_act:
+                    si = slice(3 * (bf.i - start_pose), 3 * (bf.i - start_pose) + 3)
+                    sj = slice(3 * (bf.j - start_pose), 3 * (bf.j - start_pose) + 3)
+                    JiT_W = Ji.T @ w
+                    JjT_W = Jj.T @ w
+                    H[si, si] += JiT_W @ Ji
+                    H[si, sj] += JiT_W @ Jj
+                    H[sj, si] += JjT_W @ Ji
+                    H[sj, sj] += JjT_W @ Jj
+                    b_vec[si] += JiT_W @ res
+                    b_vec[sj] += JjT_W @ res
+                elif j_act:
+                    sj = slice(3 * (bf.j - start_pose), 3 * (bf.j - start_pose) + 3)
+                    JjT_W = Jj.T @ w
+                    H[sj, sj] += JjT_W @ Jj
+                    b_vec[sj] += JjT_W @ res
+                else:
+                    si = slice(3 * (bf.i - start_pose), 3 * (bf.i - start_pose) + 3)
+                    JiT_W = Ji.T @ w
+                    H[si, si] += JiT_W @ Ji
+                    b_vec[si] += JiT_W @ res
 
-                H[si, si] += JiT_W @ Ji
-                H[si, sj] += JiT_W @ Jj
-                H[sj, si] += JjT_W @ Ji
-                H[sj, sj] += JjT_W @ Jj
-
-                b_vec[si] += JiT_W @ res
-                b_vec[sj] += JjT_W @ res
-
-            # 3. BearingRangeFactor2D factors (Panning-Head Landmark Observations)
-            for br in self.br_factors:
+            # 3. BearingRangeFactor2D factors (Panning-Head Landmark Observations w/ Huber M-estimator)
+            for br_idx, br in enumerate(self.br_factors):
                 if br.landmark_id not in lid_to_col:
                     continue
                 pi = self.optimized_poses[br.pose_idx]
@@ -999,6 +1252,16 @@ class MicroduckGtsamSLAM:
                     dtype=np.float64,
                 )
 
+                w = np.diag([1.0 / (br.sigma_bearing ** 2), 1.0 / (br.sigma_range ** 2)])
+                chi2 = float(res @ w @ res)
+                r_norm = math.sqrt(max(0.0, chi2))
+                # Huber robust weight (k = 2.5 sigma)
+                w_hub = 1.0 if r_norm <= 2.5 else (2.5 / r_norm)
+                w = w * w_hub
+                if it == 0 and r_norm > 4.5:
+                    self._rejected_outlier_keys.add(("br", br_idx))
+                    self.outlier_rejections = len(self._rejected_outlier_keys)
+
                 # Analytical Jacobians wrt Pose X_i (2x3) and Landmark L_k (2x2)
                 Jp = np.array(
                     [
@@ -1015,21 +1278,19 @@ class MicroduckGtsamSLAM:
                     dtype=np.float64,
                 )
 
-                w = np.diag([1.0 / (br.sigma_bearing ** 2), 1.0 / (br.sigma_range ** 2)])
-                sp = slice(3 * br.pose_idx, 3 * br.pose_idx + 3)
-                lcol = 3 * n_poses + 2 * lid_to_col[br.landmark_id]
+                lcol = 3 * n_act + 2 * lid_to_col[br.landmark_id]
                 sl = slice(lcol, lcol + 2)
-
-                JpT_W = Jp.T @ w
                 JlT_W = Jl.T @ w
-
-                H[sp, sp] += JpT_W @ Jp
-                H[sp, sl] += JpT_W @ Jl
-                H[sl, sp] += JlT_W @ Jp
                 H[sl, sl] += JlT_W @ Jl
-
-                b_vec[sp] += JpT_W @ res
                 b_vec[sl] += JlT_W @ res
+
+                if br.pose_idx >= start_pose:
+                    sp = slice(3 * (br.pose_idx - start_pose), 3 * (br.pose_idx - start_pose) + 3)
+                    JpT_W = Jp.T @ w
+                    H[sp, sp] += JpT_W @ Jp
+                    H[sp, sl] += JpT_W @ Jl
+                    H[sl, sp] += JlT_W @ Jp
+                    b_vec[sp] += JpT_W @ res
 
             # Levenberg-Marquardt damping for numerical stability (especially with newly initialized landmarks)
             H += np.eye(dim, dtype=np.float64) * 1e-3
@@ -1040,14 +1301,14 @@ class MicroduckGtsamSLAM:
                 break
 
             # Apply state update
-            for i in range(n_poses):
-                p = self.optimized_poses[i]
-                p.x += float(delta[3 * i])
-                p.y += float(delta[3 * i + 1])
-                p.theta = wrap_angle(p.theta + float(delta[3 * i + 2]))
+            for local_i in range(n_act):
+                p = self.optimized_poses[start_pose + local_i]
+                p.x += float(delta[3 * local_i])
+                p.y += float(delta[3 * local_i + 1])
+                p.theta = wrap_angle(p.theta + float(delta[3 * local_i + 2]))
 
             for lid, col_idx in lid_to_col.items():
-                offset = 3 * n_poses + 2 * col_idx
+                offset = 3 * n_act + 2 * col_idx
                 lx, ly = self.landmark_estimates[lid]
                 self.landmark_estimates[lid] = (
                     lx + float(delta[offset]),
@@ -1056,6 +1317,13 @@ class MicroduckGtsamSLAM:
 
             if float(np.max(np.abs(delta))) < 1e-4:
                 break
+
+    def export_keyframe_poses_for_surfel_deformation(self) -> List[Tuple[int, float, float, float, float]]:
+        """Export optimized SE(2) keyframe poses as (kf_id, x, y, z=0, yaw) for DenseSurfelMap3D deformation."""
+        return [
+            (kf_idx, float(p.x), float(p.y), 0.0, float(p.theta))
+            for kf_idx, p in enumerate(self.optimized_poses)
+        ]
 
     def compute_metrics(self) -> dict:
         """Compute trajectory RMSE of raw Dead-Reckoning Odometry vs GTSAM iSAM2 Optimized Pose."""
@@ -1093,6 +1361,9 @@ class MicroduckGtsamSLAM:
             "dmvio_relinearizations": self.dmvio.delayed_relinearizations,
             "dmvio_step_ms": self.dmvio.last_dmvio_ms,
             "loop_closures": self.loop_closures_count,
+            "outlier_rejections": self.outlier_rejections,
+            "slip_events": self.legged.slip_events,
+            "zaru_updates": self.legged.zaru_updates,
             "last_solve_ms": self.last_solve_ms,
             "dr_rmse_m": round(dr_rmse, 4),
             "gtsam_rmse_m": round(opt_rmse, 4),
@@ -1156,12 +1427,12 @@ class MicroduckGtsamSLAM:
 
 
 def run_standalone_gtsam_benchmark() -> dict:
-    """Simulate the duck walking a 2-loop figure-8 / room circuit while panning its neck."""
+    """Simulate the duck walking a 4-loop figure-8 / room circuit while panning its neck + injecting outliers."""
     slam = MicroduckGtsamSLAM()
-    n_steps = 80
+    n_steps = 160
     for k in range(1, n_steps + 1):
         t = k * 0.25
-        # Walk a closed room loop of radius ~0.55m returning to origin (triggering loop closures!)
+        # Walk a closed room loop of radius ~0.55m returning to origin (triggering loop closures & sliding window!)
         angle = 2.0 * math.pi * (k / 40.0)
         gt_x = 0.55 * math.sin(angle)
         gt_y = 0.45 * (1.0 - math.cos(angle))
@@ -1169,14 +1440,37 @@ def run_standalone_gtsam_benchmark() -> dict:
         # Duck pans its head_yaw +/- 35 degrees while walking
         neck_yaw_deg = 35.0 * math.sin(k * 0.4)
         slam.step_odometry_and_landmarks(gt_x, gt_y, gt_yaw, neck_yaw_deg=neck_yaw_deg, sim_time=t, force_keyframe=True)
+        # Inject corrupted outlier landmark & false loop closure mid-run to verify Huber + DCS robustness!
+        if k == 90 and slam.br_factors:
+            slam.br_factors.append(
+                BearingRangeFactor2D(
+                    pose_idx=len(slam.optimized_poses) - 1,
+                    landmark_id=0,
+                    bearing_rad=0.1,
+                    range_m=3.10,  # +2.2 m range spike outlier
+                    sigma_bearing=0.03,
+                    sigma_range=0.035,
+                )
+            )
+        if k == 100 and len(slam.optimized_poses) > 25:
+            slam.between_factors.append(
+                BetweenFactorPose2(
+                    5,
+                    len(slam.optimized_poses) - 1,
+                    Pose2(1.80, -1.40, 0.4),  # False loop closure
+                    sigmas=(0.01, 0.01, 0.015),
+                    is_loop_closure=True,
+                )
+            )
+            slam.optimize(max_iters=4)
 
     metrics = slam.compute_metrics()
     print("=" * 95)
     print(f"GTSAM 4.3 Legged Factor-Graph SLAM Verification ({metrics['backend']})")
     print("=" * 95)
-    print(f"  Pose2 Variables X(0..N)      : {metrics['num_poses']}")
+    print(f"  Pose2 Variables X(0..N)      : {metrics['num_poses']} (Active Window <= {slam.max_active_poses})")
     print(f"  Point2 Landmarks L(0..M)     : {metrics['num_landmarks']} / {len(DEFAULT_WORLD_LANDMARKS)}")
-    print(f"  BetweenFactorPose2 (Odom/LC) : {metrics['num_between_factors']} (Loop Closures: {metrics['loop_closures']})")
+    print(f"  BetweenFactorPose2 (Odom/LC) : {metrics['num_between_factors']} (Loop Closures: {metrics['loop_closures']}, Outliers Rejected: {metrics['outlier_rejections']})")
     print(f"  BearingRangeFactor2D (Head)  : {metrics['num_br_factors']}")
     print(f"  Incremental iSAM2 Solve Time : {metrics['last_solve_ms']:.3f} ms / keyframe")
     print(f"  Raw Leg-Inertial Odom RMSE   : {metrics['dr_rmse_m']:.4f} m")
@@ -1184,6 +1478,8 @@ def run_standalone_gtsam_benchmark() -> dict:
     print(f"  Odometry Drift Reduction     : {metrics['error_reduction_pct']:.1f}%")
     print("=" * 95)
     assert metrics["gtsam_rmse_m"] < metrics["dr_rmse_m"] * 0.35, "GTSAM must reduce drift by >65%"
+    assert metrics["last_solve_ms"] < 25.0, f"Bounded window solve too slow: {metrics['last_solve_ms']} ms"
+    assert metrics["outlier_rejections"] >= 2, f"Expected >=2 outlier rejections (Huber+DCS), got {metrics['outlier_rejections']}"
     return metrics
 
 

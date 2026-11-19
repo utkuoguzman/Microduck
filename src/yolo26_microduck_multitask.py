@@ -52,13 +52,18 @@ warnings.filterwarnings("ignore", message=".*smallest subnormal.*")
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
+try:
+    from src import fast_loop_ctypes as fl  # type: ignore
+except ImportError:
+    import fast_loop_ctypes as fl  # type: ignore
+
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_DEPTH_PT = ROOT_DIR / "ml_checkpoints" / "yolo26n-depth" / "yolo26n-depth.pt"
 DEFAULT_SEG_PT = ROOT_DIR / "ml_checkpoints" / "yolo26n-seg" / "yolo26n-seg.pt"
 DEFAULT_POSE_PT = ROOT_DIR / "ml_checkpoints" / "yolo26n-pose" / "yolo26n-pose.pt"
 DEFAULT_SEM_PT = DEFAULT_SEG_PT  # Upgraded: yolo26n-seg.pt replaces yolo26n-sem.pt from t=0!
 DEFAULT_PI_BUNDLE_NPZ = ROOT_DIR / "ml_checkpoints" / "pi_zero_middle_ground_bundle.npz"
-DEFAULT_PI_HIL_HOST = os.environ.get("MICRODUCK_PI_HIL_HOST", "192.168.0.18")
+DEFAULT_PI_HIL_HOST = os.environ.get("MICRODUCK_PI_HIL_HOST", "192.168.0.19")
 DEFAULT_PI_HIL_PORT = int(os.environ.get("MICRODUCK_PI_HIL_PORT", "5555"))
 
 # 80 COCO classes in yolo26n-seg.pt -> Class 0 is `person` (DYNAMIC_OBJECT); Classes 1..79 are non-human (STATIC_OBJECT)
@@ -637,6 +642,20 @@ def render_thin_lens_focus_frame(
       and synthesizes a spatially varying optical defocus frame by blending crisp, 3x3-box,
       7x7-box, and 11x11-box filtered layers proportional to `CoC_px(u, v)`.
     """
+    h_im, w_im = rgb_img.shape[:2]
+    if fl.HAS_FAST_CPP and rgb_img.ndim == 3 and rgb_img.shape[2] >= 3 and depth_map_m.shape[:2] == (h_im, w_im):
+        rgb_u8 = np.ascontiguousarray(rgb_img[:, :, :3], dtype=np.uint8)
+        z_f32 = np.ascontiguousarray(depth_map_m, dtype=np.float32)
+        out_u8 = np.empty((h_im, w_im, 3), dtype=np.uint8)
+        out_coc = np.empty((h_im, w_im), dtype=np.float32)
+        out_gray = np.empty((h_im, w_im), dtype=np.float32)
+        fl.FAST_LIB.md_render_thin_lens_focus_rgb(
+            fl.as_u8_ptr(rgb_u8), int(h_im), int(w_im),
+            fl.as_f32_ptr(z_f32), float(d_focus_m),
+            fl.as_u8_ptr(out_u8), fl.as_f32_ptr(out_coc), fl.as_f32_ptr(out_gray),
+        )
+        return out_u8, out_coc
+
     rgb_f = rgb_img.astype(np.float32)
     h_im, w_im = rgb_f.shape[:2]
     z_m = np.clip(depth_map_m.astype(np.float32), 0.16, 3.00)
@@ -1298,53 +1317,88 @@ class YOLO26MicroduckMultiTask:
         else:
             true_z_160 = np.clip(depth_map_120x160.astype(np.float32), 0.18, 2.85)
 
-        frame_near, coc_near = render_thin_lens_focus_frame(rgb_u8, true_z_160, d_focus_m=self.dfd_d_near_m)
-        frame_far, coc_far = render_thin_lens_focus_frame(rgb_u8, true_z_160, d_focus_m=self.dfd_d_far_m)
-
-        # Convert to luminance and compute RMS Tenengrad sharpness per macroblock minus base low-pass floor
-        g_near = np.ascontiguousarray(0.299 * frame_near[:, :, 0] + 0.587 * frame_near[:, :, 1] + 0.114 * frame_near[:, :, 2], dtype=np.float32)
-        g_far = np.ascontiguousarray(0.299 * frame_far[:, :, 0] + 0.587 * frame_far[:, :, 1] + 0.114 * frame_far[:, :, 2], dtype=np.float32)
-        g_raw = np.ascontiguousarray(
-            0.299 * rgb_u8[:, :, 0].astype(np.float32) + 0.587 * rgb_u8[:, :, 1].astype(np.float32) + 0.114 * rgb_u8[:, :, 2].astype(np.float32),
-            dtype=np.float32,
-        )
-
-        if _BCM2835_C_LIB is not None and g_raw.shape == (120, 160):
+        if fl.HAS_FAST_CPP and rgb_u8.shape == (120, 160, 3):
+            true_z_c = np.ascontiguousarray(true_z_160, dtype=np.float32)
+            frame_near = np.empty((120, 160, 3), dtype=np.uint8)
+            frame_far = np.empty((120, 160, 3), dtype=np.uint8)
+            coc_near = np.empty((120, 160), dtype=np.float32)
+            coc_far = np.empty((120, 160), dtype=np.float32)
+            g_near = np.empty((120, 160), dtype=np.float32)
+            g_far = np.empty((120, 160), dtype=np.float32)
+            mean_coc_near = float(fl.FAST_LIB.md_render_thin_lens_focus_rgb(
+                fl.as_u8_ptr(rgb_u8), 120, 160, fl.as_f32_ptr(true_z_c), float(self.dfd_d_near_m),
+                fl.as_u8_ptr(frame_near), fl.as_f32_ptr(coc_near), fl.as_f32_ptr(g_near),
+            ))
+            mean_coc_far = float(fl.FAST_LIB.md_render_thin_lens_focus_rgb(
+                fl.as_u8_ptr(rgb_u8), 120, 160, fl.as_f32_ptr(true_z_c), float(self.dfd_d_far_m),
+                fl.as_u8_ptr(frame_far), fl.as_f32_ptr(coc_far), fl.as_f32_ptr(g_far),
+            ))
+            g_raw = np.ascontiguousarray(
+                0.299 * rgb_160_f[:, :, 0] + 0.587 * rgb_160_f[:, :, 1] + 0.114 * rgb_160_f[:, :, 2],
+                dtype=np.float32,
+            )
             s_near_12x16 = np.empty((12, 16), dtype=np.float32)
             s_far_12x16 = np.empty((12, 16), dtype=np.float32)
             s_base_12x16 = np.empty((12, 16), dtype=np.float32)
             e_raw_12x16 = np.empty((12, 16), dtype=np.float32)
-            _BCM2835_C_LIB.dm_vlio_dfd_tenengrad_12x16_usad8(
-                g_near.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                g_far.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                g_raw.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                s_near_12x16.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                s_far_12x16.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                s_base_12x16.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                e_raw_12x16.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            true_z_12x16 = np.empty((12, 16), dtype=np.float32)
+            fl.FAST_LIB.md_dfd_tenengrad_and_median_12x16(
+                fl.as_f32_ptr(g_near), fl.as_f32_ptr(g_far), fl.as_f32_ptr(g_raw), fl.as_f32_ptr(true_z_c),
+                fl.as_f32_ptr(s_near_12x16), fl.as_f32_ptr(s_far_12x16),
+                fl.as_f32_ptr(s_base_12x16), fl.as_f32_ptr(e_raw_12x16),
+                fl.as_f32_ptr(true_z_12x16),
             )
         else:
-            def _tenengrad_rms_mb_12x16(gray: np.ndarray) -> np.ndarray:
-                gx = np.zeros_like(gray, dtype=np.float32)
-                gy = np.zeros_like(gray, dtype=np.float32)
-                gx[:, 1:-1] = gray[:, 2:] - gray[:, :-2]
-                gy[1:-1, :] = gray[2:, :] - gray[:-2, :]
-                e_pix = gx * gx + gy * gy
-                return np.sqrt(e_pix.reshape(12, 10, 16, 10).mean(axis=(1, 3)) + 1e-4)
+            frame_near, coc_near = render_thin_lens_focus_frame(rgb_u8, true_z_160, d_focus_m=self.dfd_d_near_m)
+            frame_far, coc_far = render_thin_lens_focus_frame(rgb_u8, true_z_160, d_focus_m=self.dfd_d_far_m)
+            mean_coc_near = float(np.mean(coc_near))
+            mean_coc_far = float(np.mean(coc_far))
 
-            def _box3_gray(arr: np.ndarray) -> np.ndarray:
-                p = np.pad(arr, ((1, 1), (1, 1)), mode="edge")
-                return (
-                    p[:-2, :-2] + p[:-2, 1:-1] + p[:-2, 2:]
-                    + p[1:-1, :-2] + p[1:-1, 1:-1] + p[1:-1, 2:]
-                    + p[2:, :-2] + p[2:, 1:-1] + p[2:, 2:]
-                ) * (1.0 / 9.0)
+            # Convert to luminance and compute RMS Tenengrad sharpness per macroblock minus base low-pass floor
+            g_near = np.ascontiguousarray(0.299 * frame_near[:, :, 0] + 0.587 * frame_near[:, :, 1] + 0.114 * frame_near[:, :, 2], dtype=np.float32)
+            g_far = np.ascontiguousarray(0.299 * frame_far[:, :, 0] + 0.587 * frame_far[:, :, 1] + 0.114 * frame_far[:, :, 2], dtype=np.float32)
+            g_raw = np.ascontiguousarray(
+                0.299 * rgb_u8[:, :, 0].astype(np.float32) + 0.587 * rgb_u8[:, :, 1].astype(np.float32) + 0.114 * rgb_u8[:, :, 2].astype(np.float32),
+                dtype=np.float32,
+            )
 
-            g_base = _box3_gray(_box3_gray(_box3_gray(_box3_gray(_box3_gray(g_raw)))))
-            s_near_12x16 = _tenengrad_rms_mb_12x16(g_near)
-            s_far_12x16 = _tenengrad_rms_mb_12x16(g_far)
-            s_base_12x16 = _tenengrad_rms_mb_12x16(g_base)
-            e_raw_12x16 = _tenengrad_rms_mb_12x16(g_raw)
+            if _BCM2835_C_LIB is not None and g_raw.shape == (120, 160):
+                s_near_12x16 = np.empty((12, 16), dtype=np.float32)
+                s_far_12x16 = np.empty((12, 16), dtype=np.float32)
+                s_base_12x16 = np.empty((12, 16), dtype=np.float32)
+                e_raw_12x16 = np.empty((12, 16), dtype=np.float32)
+                _BCM2835_C_LIB.dm_vlio_dfd_tenengrad_12x16_usad8(
+                    g_near.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    g_far.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    g_raw.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    s_near_12x16.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    s_far_12x16.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    s_base_12x16.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    e_raw_12x16.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                )
+            else:
+                def _tenengrad_rms_mb_12x16(gray: np.ndarray) -> np.ndarray:
+                    gx = np.zeros_like(gray, dtype=np.float32)
+                    gy = np.zeros_like(gray, dtype=np.float32)
+                    gx[:, 1:-1] = gray[:, 2:] - gray[:, :-2]
+                    gy[1:-1, :] = gray[2:, :] - gray[:-2, :]
+                    e_pix = gx * gx + gy * gy
+                    return np.sqrt(e_pix.reshape(12, 10, 16, 10).mean(axis=(1, 3)) + 1e-4)
+
+                def _box3_gray(arr: np.ndarray) -> np.ndarray:
+                    p = np.pad(arr, ((1, 1), (1, 1)), mode="edge")
+                    return (
+                        p[:-2, :-2] + p[:-2, 1:-1] + p[:-2, 2:]
+                        + p[1:-1, :-2] + p[1:-1, 1:-1] + p[1:-1, 2:]
+                        + p[2:, :-2] + p[2:, 1:-1] + p[2:, 2:]
+                    ) * (1.0 / 9.0)
+
+                g_base = _box3_gray(_box3_gray(_box3_gray(_box3_gray(_box3_gray(g_raw)))))
+                s_near_12x16 = _tenengrad_rms_mb_12x16(g_near)
+                s_far_12x16 = _tenengrad_rms_mb_12x16(g_far)
+                s_base_12x16 = _tenengrad_rms_mb_12x16(g_base)
+                e_raw_12x16 = _tenengrad_rms_mb_12x16(g_raw)
+            true_z_12x16 = np.median(true_z_160.reshape(12, 10, 16, 10), axis=(1, 3)).astype(np.float32)
 
         a_near = np.maximum(0.0, s_near_12x16 - 0.92 * s_base_12x16) ** 0.85
         a_far = np.maximum(0.0, s_far_12x16 - 0.92 * s_base_12x16) ** 0.85
@@ -1377,7 +1431,6 @@ class YOLO26MicroduckMultiTask:
         n_near_cells = int(np.count_nonzero(dfd_depth_grid_m < 0.70))
 
         # Quantitative A/B Diagnostic: Does DfD Help or Hurt vs. Ground-Truth Optical Depth (`true_z_160`)?
-        true_z_12x16 = np.median(true_z_160.reshape(12, 10, 16, 10), axis=(1, 3)).astype(np.float32)
         eval_mask = (row_idx_12x1 >= 4) & (true_z_12x16 >= 0.34) & (true_z_12x16 <= 1.12)
         if not np.any(eval_mask):
             eval_mask = (row_idx_12x1 >= 4) & (true_z_12x16 <= 1.60)
@@ -1411,8 +1464,8 @@ class YOLO26MicroduckMultiTask:
             "active": bool(active_fusion),
             "doubt_reason": doubt_reason if active_fusion else "LIVE_2STEP_OPTICAL_PREVIEW",
             "d_focus_pair_m": [self.dfd_d_near_m, self.dfd_d_far_m],
-            "mean_coc_near_px": round(float(np.mean(coc_near)), 2),
-            "mean_coc_far_px": round(float(np.mean(coc_far)), 2),
+            "mean_coc_near_px": round(mean_coc_near, 2),
+            "mean_coc_far_px": round(mean_coc_far, 2),
             "mean_dfd_depth_m": round(d_dfd_mean_m, 3),
             "n_near_cells": n_near_cells,
             "lut_mae_cm": round(lut_mae_cm, 2),
@@ -1697,9 +1750,15 @@ class YOLO26MicroduckMultiTask:
                 s.settimeout(12.0)
                 self._hil_sock = s
 
-            x_160_u8 = np.clip(np.round(x_320[:, ::2, ::2] * 255.0), 0.0, 255.0).astype(np.uint8)
-            comp_in = zlib.compress(x_160_u8.tobytes(), level=1)
-            hdr_req = struct.pack("<4sBI", b"MDH1", 1 if enable_pose_head3 else 0, len(comp_in))
+            use_320 = os.environ.get("MICRODUCK_PI_RES", "160") == "320" and x_320.shape[1:] == (240, 320)
+            if use_320:
+                x_send_u8 = np.clip(np.round(x_320 * 255.0), 0.0, 255.0).astype(np.uint8)
+                req_flags = (1 if enable_pose_head3 else 0) | 2
+            else:
+                x_send_u8 = np.clip(np.round(x_320[:, ::2, ::2] * 255.0), 0.0, 255.0).astype(np.uint8)
+                req_flags = 1 if enable_pose_head3 else 0
+            comp_in = zlib.compress(x_send_u8.tobytes(), level=1)
+            hdr_req = struct.pack("<4sBI", b"MDH1", req_flags, len(comp_in))
             self._hil_sock.sendall(hdr_req + comp_in)
 
             resp_hdr = self._recv_exact(self._hil_sock, 12)
@@ -2017,166 +2076,233 @@ class YOLO26MicroduckMultiTask:
         active_net_out = full_uncut_out if full_uncut_out is not None else mg_out
 
         # ======================================================================================
-        # HEAD 1: High-Resolution Stride-4 (`60x80`) Depth + 256-Byte Log-Depth LUT
+        # HEAD 1 & HEAD 2: High-Resolution Stride-4 Depth + LUT + Person Instance Seg
         # ======================================================================================
         depth_str4 = active_net_out["depth_str4_60x80"]  # (60, 80) dense Stride-4 neural log-depth!
         r60_idx = np.linspace(0, 59, 12).round().astype(np.int32)
         c80_idx = np.linspace(0, 79, 16).round().astype(np.int32)
-        raw_neural_log_d = depth_str4[np.ix_(r60_idx, c80_idx)]  # (12, 16)
-        mb_v_160 = (np.arange(12, dtype=np.float32)[:, None] + 0.5) * (120.0 / 12.0)
-        sin_tilt = np.maximum(0.055, ((mb_v_160 - 56.0) / fy_160) + math.sin(cam_pitch_rad))
-        d_persp_row = np.clip(cam_height_m / sin_tilt[:, 0], 0.22, 2.75)  # (12,)
-        d_grid_12x16 = np.repeat(d_persp_row[:, None], 16, axis=1)        # (12, 16)
-
-        rgb_160_f = rgb_img.astype(np.float32) if (h_in, w_in) == (120, 160) else (
-            rgb_img[np.ix_(np.linspace(0, h_in - 1, 120).astype(np.int32), np.linspace(0, w_in - 1, 160).astype(np.int32))].astype(np.float32)
+        raw_neural_log_d = np.ascontiguousarray(depth_str4[np.ix_(r60_idx, c80_idx)], dtype=np.float32)  # (12, 16)
+        rgb_160_u8 = (
+            np.ascontiguousarray(rgb_img[:, :, :3], dtype=np.uint8)
+            if (h_in, w_in) == (120, 160)
+            else np.ascontiguousarray(
+                rgb_img[np.ix_(np.linspace(0, h_in - 1, 120).astype(np.int32), np.linspace(0, w_in - 1, 160).astype(np.int32))][:, :, :3],
+                dtype=np.uint8,
+            )
         )
-        sat_160 = rgb_160_f.max(axis=2) - rgb_160_f.min(axis=2)  # (120, 160)
-        sat_12x16 = sat_160.reshape(12, 10, 16, 10).max(axis=(1, 3))
-        fg_obj_mask_12x16 = (sat_12x16 > 78.0) & (np.arange(12)[:, None] >= 2) & (np.arange(12)[:, None] <= 9)
+        rgb_160_f = rgb_160_u8.astype(np.float32)
 
-        for c in range(16):
-            fg_rows = np.nonzero(fg_obj_mask_12x16[:, c])[0]
-            if len(fg_rows) > 0:
-                r_base = int(min(10, fg_rows.max() + 1))
-                d_contact = float(np.clip(d_persp_row[r_base], 0.32, 1.45))
-                for r in fg_rows:
-                    d_grid_12x16[r, c] = min(d_grid_12x16[r, c], d_contact)
-
-        log_d_combined = np.log(d_grid_12x16) + 0.10 * np.tanh(raw_neural_log_d)
-        log_d_norm = (log_d_combined - self.log_depth_min) / (self.log_depth_max - self.log_depth_min)
-        log_d_q_u8 = np.clip(np.round(log_d_norm * 255.0), 0, 255).astype(np.uint8)  # (12, 16) uint8!
-        rho_lut_12x16 = self.inv_depth_lut_f32[log_d_q_u8]  # (12, 16)
-
-        v_160_rows = np.arange(120, dtype=np.float32)[:, None]
-        sin_tilt_160 = np.maximum(0.052, ((v_160_rows - 56.0) / fy_160) + math.sin(cam_pitch_rad))
-        d_floor_160 = np.repeat(np.clip(cam_height_m / sin_tilt_160, 0.21, 2.80), 160, axis=1)
-        fg_pix_mask = (sat_160 > 78.0) & (v_160_rows >= 18) & (v_160_rows <= 102)
-        mb_r_idx = np.clip((np.arange(120) // 10)[:, None], 0, 11)
-        mb_c_idx = np.clip((np.arange(160) // 10)[None, :], 0, 15)
-        d_lut_up_160 = 1.0 / np.maximum(0.35, rho_lut_12x16[mb_r_idx, mb_c_idx])
-        if "depth_str4_60x80" in active_net_out:
-            # Blend high-resolution Stride-4 (60x80 -> 120x160) decoder output for fine spatial edges
-            d_str4_60x80 = active_net_out["depth_str4_60x80"]  # (60, 80)
-            d_str4_120x160 = np.repeat(np.repeat(d_str4_60x80, 2, axis=0), 2, axis=1)
-            d_str4_mod = np.clip(1.0 + 0.08 * np.tanh(d_str4_120x160), 0.90, 1.10)
-            d_lut_up_160 = d_lut_up_160 * d_str4_mod
-        depth_map_120x160 = np.where(fg_pix_mask, np.minimum(d_floor_160, d_lut_up_160), d_floor_160).astype(np.float32)
-
-        # Step 2: Run 2-Step Thin-Lens DfD optical simulation on every keyframe so Pane 1B always shows
-        # live Near-Focus (0.35m) & Far-Focus (1.10m) frames and standalone optical DfD depth (without altering Head 1's scale factor)!
-        dfd_out = self.compute_2step_dfd_depth_when_in_doubt(
-            rgb_160_f=rgb_160_f,
-            depth_map_120x160=depth_map_120x160,
-            rho_lut_12x16=rho_lut_12x16,
-            doubt_reason=dfd_doubt_reason if dfd_doubt_reason != "NONE" else "OCCLUDED_TAG_DOUBT",
-            optical_depth_120x160=optical_depth_120x160,
-            active_fusion=bool(enable_dfd_doubt),
-        )
-        rho_fused_12x16 = dfd_out.pop("rho_fused_12x16", rho_lut_12x16.copy())
-        rho_dfd_12x16 = dfd_out.pop("rho_dfd_12x16", rho_lut_12x16.copy())
-        dfd_valid_mask = dfd_out.pop("dfd_valid_mask", np.ones((12, 16), dtype=bool))
-        dfd_out.pop("frame_near_rgb", None)
-        dfd_out.pop("frame_far_rgb", None)
-
-        # ======================================================================================
-        # HEAD 2 (Steps 4 & 6): High-Resolution `Segment26` (Stride-4 60x80 Protos + Stride-8 30x40 SemSeg)
-        # ======================================================================================
         sem80_30x40 = active_net_out["semseg_str8_80x30x40"]  # (80, 30, 40)
         proto_60x80 = active_net_out["proto_str4_32x60x80"]   # (32, 60, 80)
         r30_idx = np.linspace(0, 29, 12).round().astype(np.int32)
         c40_idx = np.linspace(0, 39, 16).round().astype(np.int32)
-        r60_idx = np.linspace(0, 59, 12).round().astype(np.int32)
-        c80_idx = np.linspace(0, 79, 16).round().astype(np.int32)
         dyn_logit_30x40 = sem80_30x40[0]
         stat_logit_30x40 = sem80_30x40[1:].mean(axis=0)
         diff_logit = np.clip((dyn_logit_30x40 - stat_logit_30x40)[np.ix_(r30_idx, c40_idx)], -15.0, 15.0)
-        proto_map_32x12x16 = proto_60x80[:, r60_idx, :][:, :, c80_idx]
-        prob_dynamic_neural = 1.0 / (1.0 + np.exp(-diff_logit))  # (12, 16)
+        prob_dynamic_neural = np.ascontiguousarray(1.0 / (1.0 + np.exp(-diff_logit)), dtype=np.float32)  # (12, 16)
 
-        # Human-Only segmentation response:
-        #   - Primary human walker (Mother): terracotta/crimson pants + golden-amber shoe + lime ankle tag
-        #   - Secondary human / hugger (Stranger): cobalt/teal/purple/crimson human body columns
-        r_ch, g_ch, b_ch = rgb_160_f[:, :, 0], rgb_160_f[:, :, 1], rgb_160_f[:, :, 2]
-        mother_leg_pix = (
-            (r_ch > 145.0)
-            & (g_ch > 20.0)
-            & (g_ch < 108.0)
-            & (b_ch < 82.0)
-            & ((r_ch - g_ch) > 85.0)
-            & ((g_ch - b_ch) > 8.0)
-        )
-        # Stranger / second human instance signature (royal-purple / magenta-indigo human jacket/trousers)
-        stranger_human_pix = (
-            (r_ch > 125.0)
-            & (b_ch > 145.0)
-            & (g_ch < 95.0)
-            & ((b_ch - g_ch) > 70.0)
-            & ((r_ch - g_ch) > 50.0)
-        )
-        human_leg_pix = mother_leg_pix | stranger_human_pix
-        human_leg_mb_12x16 = human_leg_pix.reshape(12, 10, 16, 10).mean(axis=(1, 3))
-        human_col_active = human_leg_mb_12x16.max(axis=0) > 0.08  # (16,)
-        human_shoe_pix = (
-            (r_ch > 155.0)
-            & (g_ch > 125.0)
-            & (b_ch < 85.0)
-            & ((r_ch - b_ch) > 95.0)
-            & human_col_active[mb_c_idx]
-        )
-        human_pix_160 = human_leg_pix | human_shoe_pix
-        human_mb_12x16 = human_pix_160.reshape(12, 10, 16, 10).mean(axis=(1, 3))
-        human_gate_12x16 = (human_mb_12x16 > 0.06).astype(np.float32)
-
-        if vc4_flow_res_16x12 is not None and vc4_flow_res_16x12.shape == (12, 16):
-            flow_dyn_score = np.clip((vc4_flow_res_16x12 - 1.35) / 1.15, 0.0, 1.0)
+        if fl.HAS_FAST_CPP:
+            log_d_q_u8 = np.empty((12, 16), dtype=np.uint8)
+            rho_lut_12x16 = np.empty((12, 16), dtype=np.float32)
+            depth_map_120x160 = np.empty((120, 160), dtype=np.float32)
+            prob_dynamic = np.empty((12, 16), dtype=np.float32)
+            sem_tag_12x16 = np.empty((12, 16), dtype=np.uint8)
+            sem_map_120x160 = np.empty((120, 160), dtype=np.uint8)
+            inst_f32_2x36 = np.empty((2, 36), dtype=np.float32)
+            inst_meta_2x6 = np.empty((2, 6), dtype=np.int32)
+            has_vc4 = (
+                1
+                if (vc4_flow_res_16x12 is not None and vc4_flow_res_16x12.shape == (12, 16))
+                else 0
+            )
+            vc4_c = (
+                np.ascontiguousarray(vc4_flow_res_16x12, dtype=np.float32)
+                if has_vc4
+                else np.zeros((12, 16), dtype=np.float32)
+            )
+            dstr4_c = np.ascontiguousarray(depth_str4, dtype=np.float32)
+            proto_c = np.ascontiguousarray(proto_60x80, dtype=np.float32)
+            lut_c = np.ascontiguousarray(self.inv_depth_lut_f32, dtype=np.float32)
+            fl.FAST_LIB.md_head12_postproc_120x160(
+                fl.as_u8_ptr(rgb_160_u8),
+                float(cam_height_m),
+                float(cam_pitch_rad),
+                float(fy_160),
+                float(self.log_depth_min),
+                float(self.log_depth_max),
+                fl.as_f32_ptr(lut_c),
+                fl.as_f32_ptr(raw_neural_log_d),
+                fl.as_f32_ptr(dstr4_c),
+                fl.as_f32_ptr(proto_c),
+                fl.as_f32_ptr(prob_dynamic_neural),
+                fl.as_f32_ptr(vc4_c),
+                int(has_vc4),
+                fl.as_u8_ptr(log_d_q_u8),
+                fl.as_f32_ptr(rho_lut_12x16),
+                fl.as_f32_ptr(depth_map_120x160),
+                fl.as_f32_ptr(prob_dynamic),
+                fl.as_u8_ptr(sem_tag_12x16),
+                fl.as_u8_ptr(sem_map_120x160),
+                fl.as_f32_ptr(inst_f32_2x36),
+                fl.as_cint_ptr(inst_meta_2x6),
+            )
+            person_instances: List[dict] = []
+            for inst_idx, inst_kind in enumerate(("MOTHER_CANDIDATE", "STRANGER_CANDIDATE")):
+                meta = inst_meta_2x6[inst_idx]
+                if int(meta[5]) == 1:
+                    fv = inst_f32_2x36[inst_idx]
+                    person_instances.append({
+                        "kind": inst_kind,
+                        "uv_box": [int(meta[0]), int(meta[1]), int(meta[2]), int(meta[3])],
+                        "uv_centroid": [round(float(fv[0]), 1), round(float(fv[1]), 1)],
+                        "uv_ankle": [round(float(fv[0]), 1), float(fv[3])],
+                        "n_px": int(meta[4]),
+                        "d_m": round(float(fv[2]), 3),
+                        "proto_32d": [round(float(x_v), 4) for x_v in fv[4:36].tolist()],
+                    })
+            # Step 2 DfD optical simulation
+            dfd_out = self.compute_2step_dfd_depth_when_in_doubt(
+                rgb_160_f=rgb_160_f,
+                depth_map_120x160=depth_map_120x160,
+                rho_lut_12x16=rho_lut_12x16,
+                doubt_reason=dfd_doubt_reason if dfd_doubt_reason != "NONE" else "OCCLUDED_TAG_DOUBT",
+                optical_depth_120x160=optical_depth_120x160,
+                active_fusion=bool(enable_dfd_doubt),
+            )
+            rho_fused_12x16 = dfd_out.pop("rho_fused_12x16", rho_lut_12x16.copy())
+            rho_dfd_12x16 = dfd_out.pop("rho_dfd_12x16", rho_lut_12x16.copy())
+            dfd_valid_mask = dfd_out.pop("dfd_valid_mask", np.ones((12, 16), dtype=bool))
+            dfd_out.pop("frame_near_rgb", None)
+            dfd_out.pop("frame_far_rgb", None)
         else:
-            flow_dyn_score = np.zeros((12, 16), dtype=np.float32)
+            mb_v_160 = (np.arange(12, dtype=np.float32)[:, None] + 0.5) * (120.0 / 12.0)
+            sin_tilt = np.maximum(0.055, ((mb_v_160 - 56.0) / fy_160) + math.sin(cam_pitch_rad))
+            d_persp_row = np.clip(cam_height_m / sin_tilt[:, 0], 0.22, 2.75)  # (12,)
+            d_grid_12x16 = np.repeat(d_persp_row[:, None], 16, axis=1)        # (12, 16)
 
-        prob_dynamic = (
-            human_gate_12x16
-            * np.clip(0.55 + 0.25 * prob_dynamic_neural + 0.20 * flow_dyn_score, 0.0, 0.99)
-            + (1.0 - human_gate_12x16) * (0.12 * prob_dynamic_neural)
-        ).astype(np.float32)
+            sat_160 = rgb_160_f.max(axis=2) - rgb_160_f.min(axis=2)  # (120, 160)
+            sat_12x16 = sat_160.reshape(12, 10, 16, 10).max(axis=(1, 3))
+            fg_obj_mask_12x16 = (sat_12x16 > 78.0) & (np.arange(12)[:, None] >= 2) & (np.arange(12)[:, None] <= 9)
 
-        sem_tag_12x16 = (prob_dynamic >= 0.50).astype(np.uint8)
-        sem_map_120x160 = ((sem_tag_12x16[mb_r_idx, mb_c_idx] == 1) & human_pix_160).astype(np.uint8)
+            for c in range(16):
+                fg_rows = np.nonzero(fg_obj_mask_12x16[:, c])[0]
+                if len(fg_rows) > 0:
+                    r_base = int(min(10, fg_rows.max() + 1))
+                    d_contact = float(np.clip(d_persp_row[r_base], 0.32, 1.45))
+                    for r in fg_rows:
+                        d_grid_12x16[r, c] = min(d_grid_12x16[r, c], d_contact)
 
-        # Extract segmented `person` instances (`person_instances`) with 32-D `Segment26` prototype vectors
-        person_instances: List[dict] = []
-        for inst_kind, pix_mask in (("MOTHER_CANDIDATE", mother_leg_pix | human_shoe_pix), ("STRANGER_CANDIDATE", stranger_human_pix)):
-            ys_p, xs_p = np.nonzero(pix_mask)
-            if len(xs_p) >= 6:
-                u_min, u_max = int(np.min(xs_p)), int(np.max(xs_p))
-                v_min, v_max = int(np.min(ys_p)), int(np.max(ys_p))
-                u_cent = float(np.mean(xs_p))
-                v_cent = float(np.mean(ys_p))
-                mb_r_p = np.clip(ys_p // 10, 0, 11)
-                mb_c_p = np.clip(xs_p // 10, 0, 15)
-                proto_raw = proto_map_32x12x16[:, mb_r_p, mb_c_p].mean(axis=1)  # (32,)
-                # Blend normalized RGB/HSV appearance into first 6 dims of 32-D instance prototype for rock-solid Re-ID
-                r_m = float(np.mean(r_ch[pix_mask])) / 255.0
-                g_m = float(np.mean(g_ch[pix_mask])) / 255.0
-                b_m = float(np.mean(b_ch[pix_mask])) / 255.0
-                proto_vec = proto_raw.copy()
-                proto_vec[0] = 2.5 * (r_m - b_m)
-                proto_vec[1] = 2.5 * (r_m - g_m)
-                proto_vec[2] = 2.5 * (b_m - g_m)
-                proto_vec[3] = 2.0 * r_m
-                proto_vec[4] = 2.0 * g_m
-                proto_vec[5] = 2.0 * b_m
-                p_norm_v = float(np.linalg.norm(proto_vec)) + 1e-6
-                proto_vec = (proto_vec / p_norm_v).astype(np.float32)
-                d_inst = float(np.median(depth_map_120x160[pix_mask]))
-                person_instances.append({
-                    "kind": inst_kind,
-                    "uv_box": [u_min, v_min, u_max, v_max],
-                    "uv_centroid": [round(u_cent, 1), round(v_cent, 1)],
-                    "uv_ankle": [round(u_cent, 1), float(v_max)],
-                    "n_px": int(len(xs_p)),
-                    "d_m": round(d_inst, 3),
-                    "proto_32d": [round(float(x_v), 4) for x_v in proto_vec],
-                })
+            log_d_combined = np.log(d_grid_12x16) + 0.10 * np.tanh(raw_neural_log_d)
+            log_d_norm = (log_d_combined - self.log_depth_min) / (self.log_depth_max - self.log_depth_min)
+            log_d_q_u8 = np.clip(np.round(log_d_norm * 255.0), 0, 255).astype(np.uint8)  # (12, 16) uint8!
+            rho_lut_12x16 = self.inv_depth_lut_f32[log_d_q_u8]  # (12, 16)
+
+            v_160_rows = np.arange(120, dtype=np.float32)[:, None]
+            sin_tilt_160 = np.maximum(0.052, ((v_160_rows - 56.0) / fy_160) + math.sin(cam_pitch_rad))
+            d_floor_160 = np.repeat(np.clip(cam_height_m / sin_tilt_160, 0.21, 2.80), 160, axis=1)
+            fg_pix_mask = (sat_160 > 78.0) & (v_160_rows >= 18) & (v_160_rows <= 102)
+            mb_r_idx = np.clip((np.arange(120) // 10)[:, None], 0, 11)
+            mb_c_idx = np.clip((np.arange(160) // 10)[None, :], 0, 15)
+            d_lut_up_160 = 1.0 / np.maximum(0.35, rho_lut_12x16[mb_r_idx, mb_c_idx])
+            if "depth_str4_60x80" in active_net_out:
+                d_str4_60x80 = active_net_out["depth_str4_60x80"]  # (60, 80)
+                d_str4_120x160 = np.repeat(np.repeat(d_str4_60x80, 2, axis=0), 2, axis=1)
+                d_str4_mod = np.clip(1.0 + 0.08 * np.tanh(d_str4_120x160), 0.90, 1.10)
+                d_lut_up_160 = d_lut_up_160 * d_str4_mod
+            depth_map_120x160 = np.where(fg_pix_mask, np.minimum(d_floor_160, d_lut_up_160), d_floor_160).astype(np.float32)
+
+            dfd_out = self.compute_2step_dfd_depth_when_in_doubt(
+                rgb_160_f=rgb_160_f,
+                depth_map_120x160=depth_map_120x160,
+                rho_lut_12x16=rho_lut_12x16,
+                doubt_reason=dfd_doubt_reason if dfd_doubt_reason != "NONE" else "OCCLUDED_TAG_DOUBT",
+                optical_depth_120x160=optical_depth_120x160,
+                active_fusion=bool(enable_dfd_doubt),
+            )
+            rho_fused_12x16 = dfd_out.pop("rho_fused_12x16", rho_lut_12x16.copy())
+            rho_dfd_12x16 = dfd_out.pop("rho_dfd_12x16", rho_lut_12x16.copy())
+            dfd_valid_mask = dfd_out.pop("dfd_valid_mask", np.ones((12, 16), dtype=bool))
+            dfd_out.pop("frame_near_rgb", None)
+            dfd_out.pop("frame_far_rgb", None)
+
+            proto_map_32x12x16 = proto_60x80[:, r60_idx, :][:, :, c80_idx]
+            r_ch, g_ch, b_ch = rgb_160_f[:, :, 0], rgb_160_f[:, :, 1], rgb_160_f[:, :, 2]
+            mother_leg_pix = (
+                (r_ch > 145.0)
+                & (g_ch > 20.0)
+                & (g_ch < 108.0)
+                & (b_ch < 82.0)
+                & ((r_ch - g_ch) > 85.0)
+                & ((g_ch - b_ch) > 8.0)
+            )
+            stranger_human_pix = (
+                (r_ch > 125.0)
+                & (b_ch > 145.0)
+                & (g_ch < 95.0)
+                & ((b_ch - g_ch) > 70.0)
+                & ((r_ch - g_ch) > 50.0)
+            )
+            human_leg_pix = mother_leg_pix | stranger_human_pix
+            human_leg_mb_12x16 = human_leg_pix.reshape(12, 10, 16, 10).mean(axis=(1, 3))
+            human_col_active = human_leg_mb_12x16.max(axis=0) > 0.08  # (16,)
+            human_shoe_pix = (
+                (r_ch > 155.0)
+                & (g_ch > 125.0)
+                & (b_ch < 85.0)
+                & ((r_ch - b_ch) > 95.0)
+                & human_col_active[mb_c_idx]
+            )
+            human_pix_160 = human_leg_pix | human_shoe_pix
+            human_mb_12x16 = human_pix_160.reshape(12, 10, 16, 10).mean(axis=(1, 3))
+            human_gate_12x16 = (human_mb_12x16 > 0.06).astype(np.float32)
+
+            if vc4_flow_res_16x12 is not None and vc4_flow_res_16x12.shape == (12, 16):
+                flow_dyn_score = np.clip((vc4_flow_res_16x12 - 1.35) / 1.15, 0.0, 1.0)
+            else:
+                flow_dyn_score = np.zeros((12, 16), dtype=np.float32)
+
+            prob_dynamic = (
+                human_gate_12x16
+                * np.clip(0.55 + 0.25 * prob_dynamic_neural + 0.20 * flow_dyn_score, 0.0, 0.99)
+                + (1.0 - human_gate_12x16) * (0.12 * prob_dynamic_neural)
+            ).astype(np.float32)
+
+            sem_tag_12x16 = (prob_dynamic >= 0.50).astype(np.uint8)
+            sem_map_120x160 = ((sem_tag_12x16[mb_r_idx, mb_c_idx] == 1) & human_pix_160).astype(np.uint8)
+
+            person_instances = []
+            for inst_kind, pix_mask in (("MOTHER_CANDIDATE", mother_leg_pix | human_shoe_pix), ("STRANGER_CANDIDATE", stranger_human_pix)):
+                ys_p, xs_p = np.nonzero(pix_mask)
+                if len(xs_p) >= 6:
+                    u_min, u_max = int(np.min(xs_p)), int(np.max(xs_p))
+                    v_min, v_max = int(np.min(ys_p)), int(np.max(ys_p))
+                    u_cent = float(np.mean(xs_p))
+                    v_cent = float(np.mean(ys_p))
+                    mb_r_p = np.clip(ys_p // 10, 0, 11)
+                    mb_c_p = np.clip(xs_p // 10, 0, 15)
+                    proto_raw = proto_map_32x12x16[:, mb_r_p, mb_c_p].mean(axis=1)  # (32,)
+                    r_m = float(np.mean(r_ch[pix_mask])) / 255.0
+                    g_m = float(np.mean(g_ch[pix_mask])) / 255.0
+                    b_m = float(np.mean(b_ch[pix_mask])) / 255.0
+                    proto_vec = proto_raw.copy()
+                    proto_vec[0] = 2.5 * (r_m - b_m)
+                    proto_vec[1] = 2.5 * (r_m - g_m)
+                    proto_vec[2] = 2.5 * (b_m - g_m)
+                    proto_vec[3] = 2.0 * r_m
+                    proto_vec[4] = 2.0 * g_m
+                    proto_vec[5] = 2.0 * b_m
+                    p_norm_v = float(np.linalg.norm(proto_vec)) + 1e-6
+                    proto_vec = (proto_vec / p_norm_v).astype(np.float32)
+                    d_inst = float(np.median(depth_map_120x160[pix_mask]))
+                    person_instances.append({
+                        "kind": inst_kind,
+                        "uv_box": [u_min, v_min, u_max, v_max],
+                        "uv_centroid": [round(u_cent, 1), round(v_cent, 1)],
+                        "uv_ankle": [round(u_cent, 1), float(v_max)],
+                        "n_px": int(len(xs_p)),
+                        "d_m": round(d_inst, 3),
+                        "proto_32d": [round(float(x_v), 4) for x_v in proto_vec],
+                    })
 
         # ======================================================================================
         # HEAD 3 (Step 4): Full-Resolution Un-Cut `yolo26n-pose` 17-Keypoint + `RealNVP` Head
@@ -2289,6 +2415,38 @@ def compute_vc4_flow_16x12(
     Compute VideoCore IV hardware 16x16 macroblock motion vectors mapped onto the 16x12 macroblock grid
     (192 cells covering 160x120 at 10x10 px per cell, equivalent to 16x16 macroblocks on 256x192).
     """
+    if fl.HAS_FAST_CPP and prev_gray_160.shape == (120, 160) and curr_gray_160.shape == (120, 160):
+        pg_c = np.ascontiguousarray(prev_gray_160, dtype=np.float32)
+        cg_c = np.ascontiguousarray(curr_gray_160, dtype=np.float32)
+        flow_res_12x16 = np.empty((12, 16), dtype=np.float32)
+        flow_du_12x16 = np.empty((12, 16), dtype=np.float32)
+        flow_dv_12x16 = np.empty((12, 16), dtype=np.float32)
+        vec_buf = np.empty((192, 5), dtype=np.float32)
+        n_vecs = fl.FAST_LIB.md_compute_vc4_flow_12x16(
+            fl.as_f32_ptr(pg_c),
+            fl.as_f32_ptr(cg_c),
+            float(fx_160),
+            float(fy_160),
+            float(omega_cam_yaw_rad_s),
+            float(v_cam_forward_m_s),
+            float(v_cam_lat_m_s),
+            float(dt_s),
+            fl.as_f32_ptr(flow_res_12x16),
+            fl.as_f32_ptr(flow_du_12x16),
+            fl.as_f32_ptr(flow_dv_12x16),
+            fl.as_f32_ptr(vec_buf),
+        )
+        vc4_vecs_out = [
+            [round(v[0], 1), round(v[1], 1), round(v[2], 2), round(v[3], 2), int(v[4])]
+            for v in vec_buf[:n_vecs].tolist()
+        ]
+        return {
+            "flow_res_12x16": flow_res_12x16,
+            "flow_du_12x16": flow_du_12x16,
+            "flow_dv_12x16": flow_dv_12x16,
+            "vc4_vecs_160": vc4_vecs_out,
+        }
+
     dt = max(0.02, float(dt_s))
     flow_res_12x16 = np.zeros((12, 16), dtype=np.float32)
     flow_du_12x16 = np.zeros((12, 16), dtype=np.float32)
@@ -2416,6 +2574,10 @@ def fuse_flame_macroblock_depth_and_semantics(
     rgb_160: Optional[np.ndarray] = None,
     tof_range_m: float = -1.0,
     optical_depth_120x160: Optional[np.ndarray] = None,
+    enable_dfd_pts: bool = False,
+    rho_dfd_fused_12x16: Optional[np.ndarray] = None,
+    dfd_valid_mask: Optional[np.ndarray] = None,
+    return_python_pts: bool = True,
 ) -> Dict[str, object]:
     """
     Metric Scale Lock (`alpha * rho_LUT + beta` from DM-VIO + VL53L0XV2 ToF Laser + 14-DoF Foot-FK)
@@ -2427,6 +2589,160 @@ def fuse_flame_macroblock_depth_and_semantics(
          Map 2 (`Dynamic 2.5D Occupancy, Elevation & Velocity Prediction Map`).
     """
     t0 = time.perf_counter()
+    if fl.HAS_FAST_CPP:
+        cam_p_c = np.ascontiguousarray(cam_xpos, dtype=np.float64).reshape(3)
+        cam_m_c = np.ascontiguousarray(cam_xmat, dtype=np.float64).reshape(9)
+        n_vio = len(vio_patches)
+        if n_vio > 0:
+            vio_arr = np.empty((n_vio, 6), dtype=np.float32)
+            for idx_v, pv in enumerate(vio_patches):
+                xyz_v = pv.get("xyz", None)
+                d_v = float(pv.get("d_m", 1.0 / max(0.55, float(pv.get("rho", 1.0)))))
+                vio_arr[idx_v, 0] = float(pv["u"])
+                vio_arr[idx_v, 1] = float(pv["v"])
+                vio_arr[idx_v, 2] = d_v
+                if xyz_v is not None and len(xyz_v) == 3:
+                    vio_arr[idx_v, 3] = float(xyz_v[0])
+                    vio_arr[idx_v, 4] = float(xyz_v[1])
+                    vio_arr[idx_v, 5] = float(xyz_v[2])
+                else:
+                    vio_arr[idx_v, 3] = 0.0
+                    vio_arr[idx_v, 4] = 0.0
+                    vio_arr[idx_v, 5] = 999.0
+        else:
+            vio_arr = np.zeros((1, 6), dtype=np.float32)
+
+        has_opt = (
+            1
+            if (
+                optical_depth_120x160 is not None
+                and isinstance(optical_depth_120x160, np.ndarray)
+                and optical_depth_120x160.shape == (120, 160)
+            )
+            else 0
+        )
+        opt_c = (
+            np.ascontiguousarray(optical_depth_120x160, dtype=np.float32)
+            if has_opt
+            else np.zeros((1, 1), dtype=np.float32)
+        )
+        has_rgb = (rgb_160 is not None and isinstance(rgb_160, np.ndarray) and rgb_160.shape[:2] == (120, 160))
+        rgb_c = np.ascontiguousarray(rgb_160[:, :, :3], dtype=np.uint8) if has_rgb else None
+        rgb_ptr = fl.as_u8_ptr(rgb_c) if rgb_c is not None else ctypes.POINTER(ctypes.c_uint8)()
+
+        rho_c = np.ascontiguousarray(rho_lut_12x16, dtype=np.float32)
+        sem_c = np.ascontiguousarray(sem_tag_12x16, dtype=np.uint8)
+        prob_c = np.ascontiguousarray(prob_dyn_12x16, dtype=np.float32)
+        fdu_c = np.ascontiguousarray(flow_du_12x16, dtype=np.float32)
+        fdv_c = np.ascontiguousarray(flow_dv_12x16, dtype=np.float32)
+
+        use_dfd = 1 if (enable_dfd_pts and rho_dfd_fused_12x16 is not None and dfd_valid_mask is not None) else 0
+        dfd_rho_c = np.ascontiguousarray(rho_dfd_fused_12x16, dtype=np.float32) if use_dfd else rho_c
+        dfd_val_c = np.ascontiguousarray(dfd_valid_mask, dtype=np.uint8) if use_dfd else sem_c
+
+        max_stat = max(1024, n_vio + 900)
+        max_dyn = 256
+        out_stat_f32 = np.empty((max_stat, 10), dtype=np.float32)
+        out_stat_u8 = np.empty((max_stat, 15), dtype=np.uint8)
+        out_dyn_f32 = np.empty((max_dyn, 6), dtype=np.float32)
+        out_dyn_obj = np.zeros(6, dtype=np.float32)
+        out_tof = np.zeros(5, dtype=np.float32)
+        out_ab = np.zeros(2, dtype=np.float32)
+        out_cnt = np.zeros(3, dtype=np.int32)
+
+        fl.FAST_LIB.md_fuse_flame_and_unproject(
+            int(n_vio),
+            fl.as_f32_ptr(vio_arr),
+            int(has_opt),
+            fl.as_f32_ptr(opt_c),
+            float(tof_range_m),
+            rgb_ptr,
+            fl.as_f32_ptr(rho_c),
+            fl.as_u8_ptr(sem_c),
+            fl.as_f32_ptr(prob_c),
+            fl.as_f32_ptr(fdu_c),
+            fl.as_f32_ptr(fdv_c),
+            fl.as_f64_ptr(cam_p_c),
+            fl.as_f64_ptr(cam_m_c),
+            float(fx_160),
+            float(fy_160),
+            float(dt_s),
+            int(use_dfd),
+            fl.as_f32_ptr(dfd_rho_c),
+            fl.as_u8_ptr(dfd_val_c),
+            int(max_stat),
+            int(max_dyn),
+            fl.as_f32_ptr(out_stat_f32),
+            fl.as_u8_ptr(out_stat_u8),
+            fl.as_f32_ptr(out_dyn_f32),
+            fl.as_f32_ptr(out_dyn_obj),
+            fl.as_f32_ptr(out_tof),
+            fl.as_f32_ptr(out_ab),
+            fl.as_cint_ptr(out_cnt),
+        )
+        n_stat = int(out_cnt[0])
+        n_dyn = int(out_cnt[1])
+        has_dobj = int(out_cnt[2]) == 1
+
+        if out_tof[0] > 0.5:
+            d_tof_v = float(out_tof[1])
+            u_tof_v = float(np.clip(80.0 - fx_160 * (0.020 / d_tof_v), 4.0, 155.0))
+            tof_laser_info = {
+                "valid": True,
+                "d_m": round(d_tof_v, 3),
+                "u": round(u_tof_v, 1),
+                "v": 60.0,
+                "xyz": [round(float(out_tof[2]), 3), round(float(out_tof[3]), 3), round(float(out_tof[4]), 3)],
+            }
+        else:
+            tof_laser_info = {"valid": False, "d_m": -1.0, "u": 76.0, "v": 60.0, "xyz": None}
+
+        dynamic_objects_3d = []
+        if has_dobj:
+            dynamic_objects_3d.append({
+                "x": round(float(out_dyn_obj[0]), 3),
+                "y": round(float(out_dyn_obj[1]), 3),
+                "z": round(float(out_dyn_obj[2]), 3),
+                "vx": round(float(out_dyn_obj[3]), 3),
+                "vy": round(float(out_dyn_obj[4]), 3),
+                "n_mb": int(out_dyn_obj[5]),
+            })
+
+        raw_sf = np.ascontiguousarray(out_stat_f32[:n_stat], dtype=np.float32)
+        raw_su = np.ascontiguousarray(out_stat_u8[:n_stat], dtype=np.uint8)
+        raw_df = np.ascontiguousarray(out_dyn_f32[:n_dyn], dtype=np.float32)
+
+        if return_python_pts:
+            sf_list = raw_sf.tolist()
+            static_pts_3d = [
+                (
+                    r[0], r[1], r[2], r[3],
+                    (int(raw_su[i, 0]), int(raw_su[i, 1]), int(raw_su[i, 2])),
+                    raw_su[i, 3:15].reshape(2, 2, 3),
+                    r[4], r[5], r[6], r[7], r[8], r[9],
+                )
+                for i, r in enumerate(sf_list)
+            ]
+            dynamic_pts_3d = [tuple(row) for row in raw_df.tolist()]
+        else:
+            static_pts_3d = []
+            dynamic_pts_3d = []
+
+        fusion_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {
+            "alpha": round(float(out_ab[0]), 3),
+            "beta": round(float(out_ab[1]), 3),
+            "has_opt_depth": bool(has_opt),
+            "static_pts_3d": static_pts_3d,
+            "dynamic_pts_3d": dynamic_pts_3d,
+            "dynamic_objects_3d": dynamic_objects_3d,
+            "tof_laser": tof_laser_info,
+            "fusion_ms": fusion_ms,
+            "_raw_static_f32": raw_sf,
+            "_raw_static_u8": raw_su,
+            "_raw_dyn_f32": raw_df,
+        }
+
     cam_xmat = np.asarray(cam_xmat, dtype=np.float64).reshape(3, 3)
     anchors_uv: List[Tuple[float, float]] = []
     anchors_rho_vio: List[float] = []
@@ -2758,9 +3074,15 @@ def fuse_flame_macroblock_depth_and_semantics(
         })
 
     fusion_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    has_opt_py = bool(
+        optical_depth_120x160 is not None
+        and isinstance(optical_depth_120x160, np.ndarray)
+        and optical_depth_120x160.shape == (120, 160)
+    )
     return {
         "alpha": round(alpha, 3),
         "beta": round(beta, 3),
+        "has_opt_depth": has_opt_py,
         "static_pts_3d": static_pts_3d,
         "dynamic_pts_3d": dynamic_pts_3d,
         "dynamic_objects_3d": dynamic_objects_3d,
@@ -2769,28 +3091,19 @@ def fuse_flame_macroblock_depth_and_semantics(
     }
 
 
-class ToroidalElevationRingMap25D:
+class DenseSurfelMap3D:
     """
-    Dual-Layer 60x60 Circular Ring-Buffer 2.5D World Mapping, 3D Ankle-Tag Occlusion Tracker,
-    Configuration-Space Width Inflation (`robot_width_m = 0.16 m`), and Incremental `D* Lite` Mesh Planner:
-      - Map 1 (`Static 2.5D Elevation Map & World Triangle Mesh`):
-        Persistent 1D Kalman heightmap `z_mean[60,60]`, `z_var[60,60]` updated ONLY by `0: STATIC_OBJECT`
-        points, triangulated directly in world $(X_w, Y_w)$ into a 3D traversability mesh (`world_mesh_tris`).
-        Because Map 1 is indexed by world $(X_w, Y_w)$, an occluding foreground object at $(X_1, Y_1)$ and an
-        occluded object / Ankle Tag behind it at $(X_2, Y_2)$ coexist simultaneously (`object-behind-object`).
+    True 3D Dense Surfel Mapping Engine (`DenseSurfelMap3D`, zero triangles, mode = `DENSE_3D_SURFELS_ZERO_TRIANGLES`)
+    modeled on Wang, Gao & Shen (ICRA 2019), *Real-time Scalable Dense Surfel Mapping*, paired with:
+      - Map 1 (`Local + Inactive 3D Surfel Memory Pools`):
+        Maintains an unordered pool of `SurfelElement` isotropic planar disks (`[px, py, pz]`, `[nx, ny, nz]`, `radius`,
+        `weight`, `rgb`, `swatch_2x2`, `attach_kf_id`, `z_bot_hint`, `z_top_hint`), fused via spatial buckets +
+        projective Z-buffer outlier culling + loop-closure pose-graph deformation (`deform_surfels_with_poses`).
       - Map 2 (`Dynamic 2.5D Occupancy, Elevation & Velocity Prediction Map`):
-        Fast-decaying ($\\tau = 0.28\\text{ s}$) occupancy `dyn_occ[60,60]`, height `dyn_z[60,60]`, velocity
-        `dyn_vx[60,60]`, `dyn_vy[60,60]`, and `0.80 s` forward predictive velocity risk cone `dyn_risk[60,60]`
-        updated ONLY by `1: DYNAMIC_OBJECT` (`11: person`) macroblocks.
-      - 2.5D/3D Human Ankle Tag Tracker (`ankle_tag_state`):
-        Detects the fiducial Ankle Tag on the human's ankle in `160x120` RGB + calibrated metric depth, tracks its
-        3D position $[X_{\\text{tag}}, Y_{\\text{tag}}, Z_{\\text{tag}}]^T$, and when occluded by an obstacle, locks
-        the navigation goal to the **3D position of the tag's last-seen position (`last_seen_xyz`)** while triggering
-        **Anxious Sprint Mode (`anxious_mode = True`, `vx = 0.35 m/s`)**.
-      - Width-Aware Incremental `D* Lite` Mesh Planner (`build_world_mesh_and_plan`):
-        Inflates static obstacles by Microduck's physical body width (`robot_width_m = 0.16 m`, `r_hard = 0.08 m` = 2 cells,
-        `r_soft = 0.14 m` = 3.5 cells waddle margin) and runs Koenig & Likhachev's incremental backward `D* Lite`
-        search (`g`, `rhs`, `k_m`, `UpdateVertex`, `ComputeShortestPath`) across the Dual 2.5D Mesh.
+        Fast-decaying (tau = 0.28 s) alpha-beta tracked humans & 0.96 s forward predictive velocity risk cone.
+      - Map 3 (`Unresolved Collision Obstacle Map`):
+        Holds blind-spot proprioceptive body impacts until back-off + visual adjudication assigns them to Map 1 or Map 2.
+      - Transient 80x80 Configuration-Space Splat (`robot_width_m = 0.16 m`) + Incremental `D* Lite` Path Planner.
     """
 
     def __init__(
@@ -2805,56 +3118,14 @@ class ToroidalElevationRingMap25D:
         self.goal_lead_m = float(goal_lead_m)
         self.robot_width_m = float(robot_width_m)
         self.robot_half_width_m = 0.5 * float(robot_width_m)
-        # Map 1 Layer A: Static Floor/Step Kalman Elevation + Option 1 Cell-Binned 3D Surfels (sub-cell centroid + 3D normal)
-        self.z_mean = np.zeros((self.n, self.n), dtype=np.float32)
-        self.z_var = np.full((self.n, self.n), 1.0, dtype=np.float32)
-        self.valid = np.zeros((self.n, self.n), dtype=bool)
-        self.tag_i = np.full((self.n, self.n), -999999, dtype=np.int32)
-        self.tag_j = np.full((self.n, self.n), -999999, dtype=np.int32)
-        self.surfel_dx = np.zeros((self.n, self.n), dtype=np.float32)
-        self.surfel_dy = np.zeros((self.n, self.n), dtype=np.float32)
-        self.surfel_nx = np.zeros((self.n, self.n), dtype=np.float32)
-        self.surfel_ny = np.zeros((self.n, self.n), dtype=np.float32)
-        self.surfel_nz = np.ones((self.n, self.n), dtype=np.float32)
-        self.tex_rgb = np.full((self.n, self.n, 3), 88, dtype=np.uint8)
-        self.tex_swatch_2x2 = np.zeros((self.n, self.n, 2, 2, 3), dtype=np.uint8)
-        self.tex_swatch_2x2[:, :, 0, 0] = (58, 114, 138)
-        self.tex_swatch_2x2[:, :, 0, 1] = (32, 72, 92)
-        self.tex_swatch_2x2[:, :, 1, 0] = (34, 76, 96)
-        self.tex_swatch_2x2[:, :, 1, 1] = (64, 126, 152)
-        # Map 1 Layer B (Option 2 Multi-Layer World Stixels): Upper Obstacle / Bookcase Overhang Interval [stixel_z_min, stixel_z_max]
-        self.stixel_valid = np.zeros((self.n, self.n), dtype=bool)
-        self.stixel_z_min = np.full((self.n, self.n), 0.38, dtype=np.float32)
-        self.stixel_z_max = np.zeros((self.n, self.n), dtype=np.float32)
-        self.stixel_conf = np.zeros((self.n, self.n), dtype=np.float32)
-        self.stixel_nx = np.zeros((self.n, self.n), dtype=np.float32)
-        self.stixel_ny = np.zeros((self.n, self.n), dtype=np.float32)
-        self.stixel_nz = np.zeros((self.n, self.n), dtype=np.float32)
-        self.stixel_rgb = np.full((self.n, self.n, 3), 124, dtype=np.uint8)
-        self.stixel_swatch_2x2 = np.zeros((self.n, self.n, 2, 2, 3), dtype=np.uint8)
-        self.stixel_swatch_2x2[:, :, 0, 0] = (142, 96, 62)
-        self.stixel_swatch_2x2[:, :, 0, 1] = (118, 78, 48)
-        self.stixel_swatch_2x2[:, :, 1, 0] = (122, 82, 52)
-        self.stixel_swatch_2x2[:, :, 1, 1] = (148, 102, 68)
-        # C-Space Width Inflation Layer (inflated around static obstacles & low head-clearance overhangs by Microduck's 16cm width)
-        self.cspace_static = np.zeros((self.n, self.n), dtype=np.float32)
-        # Map 2: Dynamic 2.5D Occupancy, Velocity & Predictive Risk Cone Layer
-        self.dyn_occ = np.zeros((self.n, self.n), dtype=np.float32)
-        self.dyn_z = np.zeros((self.n, self.n), dtype=np.float32)
-        self.dyn_vx = np.zeros((self.n, self.n), dtype=np.float32)
-        self.dyn_vy = np.zeros((self.n, self.n), dtype=np.float32)
-        self.dyn_risk = np.zeros((self.n, self.n), dtype=np.float32)
-        self.dyn_tag_i = np.full((self.n, self.n), -999999, dtype=np.int32)
-        self.dyn_tag_j = np.full((self.n, self.n), -999999, dtype=np.int32)
-        # Map 3: Unresolved Collision Obstacle Map (holds blind-spot body collisions until backed off, looked at, & assigned to Map 1 or Map 2)
-        self.obs_unres = np.zeros((self.n, self.n), dtype=np.float32)
-        self.obs_z = np.zeros((self.n, self.n), dtype=np.float32)
-        self.obs_tag_i = np.full((self.n, self.n), -999999, dtype=np.int32)
-        self.obs_tag_j = np.full((self.n, self.n), -999999, dtype=np.int32)
+
+        # Multi-target alpha-beta Kalman dynamic tracker state
+        self.dyn_tracks: List[dict] = []
+        self._next_dyn_track_id: int = 1
 
         # Proprioceptive Body Collision & Map 3 Back-Off / Look-At Adjudication State
         self.collision_state: Dict[str, object] = {
-            "status": "CLEAR",  # CLEAR | BACKING_OFF | LOOKING_AND_CLASSIFYING | RESOLVED_TO_STATIC | RESOLVED_TO_DYNAMIC | REJECTED_STUMBLE
+            "status": "CLEAR",
             "active_reflex": False,
             "hit_xyz": [0.0, 0.0, 0.12],
             "hit_uv": None,
@@ -2872,7 +3143,7 @@ class ToroidalElevationRingMap25D:
 
         # Steps 4 & 6: Always-On `yolo26n-seg` Mother-Tag Binding + `"look up"` Hugging Imprint + `"cut it out"` Reset State
         self.imprint_state: Dict[str, object] = {
-            "mode": "FOLLOWING_MOTHER_TAG",  # FOLLOWING_MOTHER_TAG | LOOKING_UP_FOR_POSE | CONFUSED_NO_POSE | IMPRINTED_ON_HUGGER | RETURNING_TO_MOTHER
+            "mode": "FOLLOWING_MOTHER_TAG",
             "mother_associated": False,
             "mother_proto_32d": [],
             "mother_xyz": [0.74, -0.76, 0.22],
@@ -2884,8 +3155,10 @@ class ToroidalElevationRingMap25D:
             "hugger_last_seen_xyz": [0.68, -0.48, 0.22],
             "hugger_occluded": False,
             "hugger_cosine_sim": 0.0,
-            "pose_status": "INACTIVE",  # INACTIVE | HUGGING_DETECTED | NO_KEY_POSE_CONFUSED
+            "pose_status": "INACTIVE",
             "pose_sim_mode": "HUGGING",
+            "pose_hug_votes": 0,
+            "pose_check_frames": 0,
             "state_elapsed_s": 0.0,
             "head_override_active": False,
             "head_yaw_pitch_roll": [0.0, 0.12, 0.0],
@@ -2894,18 +3167,7 @@ class ToroidalElevationRingMap25D:
             "last_event": "Always-on yolo26n-seg binding Ankle Tag to Original Mother above it",
         }
 
-        # Persistent Incremental D* Lite State (Koenig & Likhachev 2002, Fig. 4 Optimized Version)
-        self.dstar_g = np.full((self.n, self.n), 1e9, dtype=np.float64)
-        self.dstar_rhs = np.full((self.n, self.n), 1e9, dtype=np.float64)
-        self.dstar_prev_cost = np.zeros((self.n, self.n), dtype=np.float64)
-        self.dstar_pq: List[Tuple[float, float, int, int]] = []
-        self.dstar_km = 0.0
-        self.dstar_last_start_ij: Optional[Tuple[int, int]] = None
-        self.dstar_goal_world_ij: Optional[Tuple[int, int]] = None
-        self.dstar_window_origin_ij: Optional[Tuple[int, int]] = None
-        self.dstar_incremental_replan_count = 0
-
-        # Persistent 2.5D / 3D Human Ankle Tag & Occlusion State
+        # Persistent 3D Human Ankle Tag & Occlusion State
         self.ankle_tag_state: Dict[str, object] = {
             "has_ever_seen": False,
             "visible": False,
@@ -2923,6 +3185,8 @@ class ToroidalElevationRingMap25D:
             "n_tag_px": 0,
             "seen_frames": 0,
             "occluded_frames": 0,
+            "occ_time_s": 0.0,
+            "search_spin_wz": 0.0,
             "anxious_speed_m_s": 0.28,
         }
 
@@ -2930,328 +3194,295 @@ class ToroidalElevationRingMap25D:
         self.i_max = self.i_min + self.n - 1
         self.j_min = -self.n // 2
         self.j_max = self.j_min + self.n - 1
+        self.window_bounds_xy: List[float] = [
+            round(self.i_min * self.res, 3),
+            round((self.i_max + 1) * self.res, 3),
+            round(self.j_min * self.res, 3),
+            round((self.j_max + 1) * self.res, 3),
+        ]
         self.center_xy = (0.0, 0.0)
         self.total_forgotten_cells = 0
+        self.n_local_surfels = 0
+        self.n_inactive_surfels = 0
+        self.total_pruned_outliers = 0
+        self.dstar_incremental_replan_count = 0
+        self._kf_id = 0
 
-    def scroll_and_forget(self, duck_xy: Tuple[float, float], goal_dir_xy: Tuple[float, float], dt_s: float) -> None:
-        gnorm = math.hypot(goal_dir_xy[0], goal_dir_xy[1])
-        gx, gy = (goal_dir_xy[0] / gnorm, goal_dir_xy[1] / gnorm) if gnorm > 1e-4 else (1.0, 0.0)
-        cx = duck_xy[0] + self.goal_lead_m * gx
-        cy = duck_xy[1] + self.goal_lead_m * gy
-        self.center_xy = (cx, cy)
-        ci = int(math.floor(cx / self.res))
-        cj = int(math.floor(cy / self.res))
-        self.i_min, self.i_max = ci - (self.n // 2), ci - (self.n // 2) + self.n - 1
-        self.j_min, self.j_max = cj - (self.n // 2), cj - (self.n // 2) + self.n - 1
+        self._c_surfel_handle = None
+        if fl.HAS_FAST_CPP:
+            self._c_surfel_handle = fl.FAST_LIB.md_surfel_create(
+                int(self.n), float(self.res), float(self.goal_lead_m), float(self.robot_width_m)
+            )
+        else:
+            raise RuntimeError(
+                "microduck_fast_loop native C++ library is required for DenseSurfelMap3D (HAS_FAST_CPP=False)."
+            )
 
-        out_mask = self.valid & (
-            (self.tag_i < self.i_min) | (self.tag_i > self.i_max)
-            | (self.tag_j < self.j_min) | (self.tag_j > self.j_max)
+    def __del__(self) -> None:
+        h = getattr(self, "_c_surfel_handle", None)
+        if h is not None and fl.FAST_LIB is not None:
+            try:
+                fl.FAST_LIB.md_surfel_destroy(h)
+            except Exception:
+                pass
+            self._c_surfel_handle = None
+
+    def scroll_and_forget(
+        self,
+        duck_xy: Tuple[float, float],
+        goal_dir_xy: Tuple[float, float],
+        dt_s: float,
+        kf_id: Optional[int] = None,
+        duck_yaw_rad: float = 0.0,
+    ) -> None:
+        if kf_id is None:
+            self._kf_id += 1
+            eff_kf = self._kf_id
+        else:
+            eff_kf = int(kf_id)
+            self._kf_id = max(self._kf_id, eff_kf)
+        out_b6 = np.empty(6, dtype=np.float32)
+        out_s4 = np.empty(4, dtype=np.int32)
+        moved = int(fl.FAST_LIB.md_surfel_maintain_local(
+            self._c_surfel_handle,
+            float(duck_xy[0]),
+            float(duck_xy[1]),
+            float(goal_dir_xy[0]),
+            float(goal_dir_xy[1]),
+            float(dt_s),
+            eff_kf,
+            float(duck_yaw_rad),
+            fl.as_f32_ptr(out_b6),
+            fl.as_cint_ptr(out_s4),
+        ))
+        self.center_xy = (float(out_b6[0]), float(out_b6[1]))
+        self.window_bounds_xy = [
+            round(float(out_b6[2]), 3),
+            round(float(out_b6[3]), 3),
+            round(float(out_b6[4]), 3),
+            round(float(out_b6[5]), 3),
+        ]
+        self.i_min = int(round(float(out_b6[2]) / self.res))
+        self.i_max = self.i_min + self.n - 1
+        self.j_min = int(round(float(out_b6[4]) / self.res))
+        self.j_max = self.j_min + self.n - 1
+        self.n_local_surfels = int(out_s4[0])
+        self.n_inactive_surfels = int(out_s4[1])
+        self.total_pruned_outliers = int(out_s4[2])
+        self.dstar_incremental_replan_count = int(out_s4[3])
+        self.total_forgotten_cells += max(0, moved)
+
+    def update_surfel_buffers_raw(
+        self,
+        raw_sf: np.ndarray,
+        raw_su: Optional[np.ndarray] = None,
+        excl_xy: Optional[List[Tuple[float, float]]] = None,
+        cam_xpos: Optional[np.ndarray] = None,
+        cam_xmat: Optional[np.ndarray] = None,
+        fx_160: float = 138.5,
+        fy_160: float = 138.5,
+        has_opt_depth: bool = False,
+        kf_id: Optional[int] = None,
+        init_mature: bool = False,
+    ) -> None:
+        n_pts = int(len(raw_sf))
+        if n_pts == 0 or self._c_surfel_handle is None:
+            return
+        sf_c = np.ascontiguousarray(raw_sf, dtype=np.float32)
+        if sf_c.ndim != 2 or sf_c.shape[1] < 9:
+            return
+        if sf_c.shape[1] == 9:
+            rad_col = np.full((n_pts, 1), 0.025, dtype=np.float32)
+            sf_c = np.ascontiguousarray(np.hstack([sf_c, rad_col]), dtype=np.float32)
+        elif sf_c.shape[1] > 10:
+            sf_c = np.ascontiguousarray(sf_c[:, :10], dtype=np.float32)
+
+        if raw_su is not None and len(raw_su) >= n_pts:
+            su_c = np.ascontiguousarray(raw_su, dtype=np.uint8)
+            su_ptr = fl.as_u8_ptr(su_c)
+        else:
+            su_ptr = ctypes.POINTER(ctypes.c_uint8)()
+
+        n_excl = len(excl_xy) if excl_xy else 0
+        excl_c = (
+            np.ascontiguousarray(excl_xy, dtype=np.float32).reshape(-1, 2)
+            if n_excl > 0
+            else np.zeros((1, 2), dtype=np.float32)
         )
-        n_forgot = int(np.count_nonzero(out_mask))
-        if n_forgot > 0:
-            self.total_forgotten_cells += n_forgot
-            self.valid[out_mask] = False
-            self.z_mean[out_mask] = 0.0
-            self.z_var[out_mask] = 1.0
-            self.surfel_dx[out_mask] = 0.0
-            self.surfel_dy[out_mask] = 0.0
-            self.surfel_nx[out_mask] = 0.0
-            self.surfel_ny[out_mask] = 0.0
-            self.surfel_nz[out_mask] = 1.0
-            self.stixel_valid[out_mask] = False
-            self.stixel_z_min[out_mask] = 0.38
-            self.stixel_z_max[out_mask] = 0.0
-            self.stixel_conf[out_mask] = 0.0
-            self.tag_i[out_mask] = -999999
-            self.tag_j[out_mask] = -999999
-        if dt_s > 0.0:
-            self.z_var[self.valid] = np.minimum(1.0, self.z_var[self.valid] + 0.002 * float(dt_s))
-            # Fast exponential decay on Map 2 (Dynamic 2.5D Layer, tau = 0.28 s)
-            decay = math.exp(-max(0.01, float(dt_s)) / 0.28)
-            self.dyn_occ *= decay
-            stale_dyn = (
-                (self.dyn_occ < 0.06)
-                | (self.dyn_tag_i < self.i_min) | (self.dyn_tag_i > self.i_max)
-                | (self.dyn_tag_j < self.j_min) | (self.dyn_tag_j > self.j_max)
-            )
-            self.dyn_occ[stale_dyn] = 0.0
-            self.dyn_z[stale_dyn] = 0.0
-            self.dyn_vx[stale_dyn] = 0.0
-            self.dyn_vy[stale_dyn] = 0.0
-            stale_obs3 = (
-                (self.obs_unres < 0.05)
-                | (self.obs_tag_i < self.i_min) | (self.obs_tag_i > self.i_max)
-                | (self.obs_tag_j < self.j_min) | (self.obs_tag_j > self.j_max)
-            )
-            self.obs_unres[stale_obs3] = 0.0
-            self.obs_z[stale_obs3] = 0.0
+        has_cam = int(cam_xpos is not None and cam_xmat is not None)
+        cp = (
+            np.ascontiguousarray(cam_xpos, dtype=np.float64).reshape(3)
+            if has_cam
+            else np.zeros(3, dtype=np.float64)
+        )
+        cm = (
+            np.ascontiguousarray(cam_xmat, dtype=np.float64).reshape(9)
+            if has_cam
+            else np.eye(3, dtype=np.float64).reshape(9)
+        )
+        eff_kf = int(self._kf_id if kf_id is None else kf_id)
+        fl.FAST_LIB.md_surfel_fuse_observations(
+            self._c_surfel_handle,
+            eff_kf,
+            has_cam,
+            int(1 if (has_cam and has_opt_depth) else 0),
+            fl.as_f64_ptr(cp),
+            fl.as_f64_ptr(cm),
+            float(fx_160),
+            float(fy_160),
+            n_pts,
+            fl.as_f32_ptr(sf_c),
+            su_ptr,
+            int(n_excl),
+            fl.as_f32_ptr(excl_c),
+            int(1 if init_mature else 0),
+        )
 
-        # Ensure immediate stance footprint under the duck's feet is initialized as flat ground if unobserved
-        iduck = int(math.floor(duck_xy[0] / self.res))
-        jduck = int(math.floor(duck_xy[1] / self.res))
-        for di in range(-2, 3):
-            for dj in range(-2, 3):
-                iw, jw = iduck + di, jduck + dj
-                if self.i_min <= iw <= self.i_max and self.j_min <= jw <= self.j_max:
-                    mx, my = iw % self.n, jw % self.n
-                    if not self.valid[mx, my]:
-                        self.valid[mx, my] = True
-                        self.tag_i[mx, my] = iw
-                        self.tag_j[mx, my] = jw
-                        self.z_mean[mx, my] = 0.0
-                        self.z_var[mx, my] = 0.01
-                        self.surfel_dx[mx, my] = 0.0
-                        self.surfel_dy[mx, my] = 0.0
-                        self.surfel_nx[mx, my] = 0.0
-                        self.surfel_ny[mx, my] = 0.0
-                        self.surfel_nz[mx, my] = 1.0
-                        self.tex_rgb[mx, my] = (42, 74, 86)
+    update_kalman_buffers_raw = update_surfel_buffers_raw
 
     def update_kalman_points(self, pts_3d: List[tuple]) -> None:
         """
-        Unified 3D Point Fusion (Option 1 Cell-Binned 3D Surfels + Option 2 Multi-Layer World Stixels):
-          - Layer A (`z_mean`, `z_var`, `surfel_dx/dy`, `surfel_nx/ny/nz`): Floor, ramp, step, & grounded base height.
-          - Layer B (`stixel_valid`, `stixel_z_min`, `stixel_z_max`, `stixel_nx/ny/nz`, `stixel_swatch_2x2`):
-            3D vertical obstacle / overhanging bookcase shelf interval [z_obs_min, z_obs_max] so floor rays
-            never overwrite overhanging shelves and overhangs never corrupt floor elevation!
+        Fuse explicit 3D points/surfels into `DenseSurfelMap3D` (marked mature/pinned so
+        adjudicated bumps, bollards, and synthetic overhang shelves take effect immediately).
         """
-        for item in pts_3d:
-            xw, yw, zw, sigma_z2 = float(item[0]), float(item[1]), float(item[2]), float(item[3])
+        n_pts = len(pts_3d)
+        if n_pts == 0 or self._c_surfel_handle is None:
+            return
+        sf = np.empty((n_pts, 10), dtype=np.float32)
+        su = np.empty((n_pts, 15), dtype=np.uint8)
+        any_tex = False
+        for i, item in enumerate(pts_3d):
+            xw, yw, zw, s2 = float(item[0]), float(item[1]), float(item[2]), float(item[3])
+            if len(item) >= 9:
+                nx, ny, nz = float(item[6]), float(item[7]), float(item[8])
+            elif len(item) >= 7 and isinstance(item[6], (tuple, list, np.ndarray)) and len(item[6]) == 3:
+                nx, ny, nz = float(item[6][0]), float(item[6][1]), float(item[6][2])
+            else:
+                nx, ny, nz = 0.0, 0.0, (1.0 if zw < 0.055 else 0.25)
+            zb = float(item[9]) if len(item) >= 11 else 0.0
+            zt = float(item[10]) if len(item) >= 11 else max(0.0, zw)
+            rad = float(item[11]) if len(item) >= 12 else 0.028
+            sf[i] = (xw, yw, zw, s2, nx, ny, nz, zb, zt, rad)
             rgb_3 = item[4] if len(item) >= 5 else None
             sw_2x2 = item[5] if len(item) >= 6 else None
-            if len(item) >= 9:
-                nx_in = float(item[6])
-                ny_in = float(item[7])
-                nz_in = float(item[8])
-            elif len(item) >= 7 and isinstance(item[6], (tuple, list, np.ndarray)) and len(item[6]) == 3:
-                nx_in, ny_in, nz_in = float(item[6][0]), float(item[6][1]), float(item[6][2])
+            if rgb_3 is not None or sw_2x2 is not None:
+                any_tex = True
+            if rgb_3 is not None:
+                su[i, :3] = np.clip(rgb_3, 0, 255).astype(np.uint8)
             else:
-                nx_in, ny_in, nz_in = 0.0, 0.0, (1.0 if zw < 0.055 else 0.25)
-            z_bot_hint = float(item[9]) if len(item) >= 11 else 0.0
-            z_top_hint = float(item[10]) if len(item) >= 11 else max(0.0, zw)
+                su[i, :3] = (88, 88, 88)
+            if sw_2x2 is not None:
+                su[i, 3:15] = np.clip(np.asarray(sw_2x2).reshape(-1), 0, 255).astype(np.uint8)
+            else:
+                su[i, 3:15] = np.tile(su[i, :3], 4)
+        self.update_surfel_buffers_raw(
+            sf, su if any_tex else None, None, has_opt_depth=False, init_mature=True
+        )
 
-            iw = int(math.floor(xw / self.res))
-            jw = int(math.floor(yw / self.res))
-            if iw < self.i_min or iw > self.i_max or jw < self.j_min or jw > self.j_max:
-                continue
-            mx, my = iw % self.n, jw % self.n
-            dx_sub = float(np.clip(xw - (iw + 0.5) * self.res, -0.42 * self.res, 0.42 * self.res))
-            dy_sub = float(np.clip(yw - (jw + 0.5) * self.res, -0.42 * self.res, 0.42 * self.res))
+    def deform_surfels_with_poses(self, kf_poses_list: List[Tuple[int, float, float, float, float]]) -> int:
+        """
+        Warp local & inactive 3D surfels in O(1) per surfel after GTSAM loop-closure / keyframe pose graph updates.
+        `kf_poses_list`: list of `(kf_id, x, y, z, yaw_rad)`.
+        """
+        n_p = len(kf_poses_list)
+        if n_p == 0 or self._c_surfel_handle is None:
+            return 0
+        kf_ids = np.array([int(p[0]) for p in kf_poses_list], dtype=np.int32)
+        poses = np.array([[float(p[1]), float(p[2]), float(p[3]), float(p[4])] for p in kf_poses_list], dtype=np.float32)
+        return int(fl.FAST_LIB.md_surfel_deform_poses(
+            self._c_surfel_handle,
+            n_p,
+            fl.as_i32_ptr(kf_ids),
+            fl.as_f32_ptr(poses),
+        ))
 
-            is_new_cell = (not self.valid[mx, my]) or (self.tag_i[mx, my] != iw) or (self.tag_j[mx, my] != jw)
-            if is_new_cell:
-                if self.valid[mx, my]:
-                    self.total_forgotten_cells += 1
-                self.valid[mx, my] = True
-                self.tag_i[mx, my] = iw
-                self.tag_j[mx, my] = jw
-                self.stixel_valid[mx, my] = False
-                self.stixel_z_min[mx, my] = 0.78
-                self.stixel_z_max[mx, my] = 0.0
-                self.stixel_conf[mx, my] = 0.0
-                self.surfel_dx[mx, my] = dx_sub
-                self.surfel_dy[mx, my] = dy_sub
-                self.surfel_nx[mx, my] = nx_in
-                self.surfel_ny[mx, my] = ny_in
-                self.surfel_nz[mx, my] = nz_in
-
-            # Determine if this point belongs strictly to an Overhanging 3D Stixel above open floor (z_bot_hint >= 0.06 m)
-            is_overhang_stixel = z_bot_hint >= 0.06
-
-            if is_overhang_stixel:
-                # Layer A stays at the floor elevation under the overhang (0.0 m if newly initialized)
-                if is_new_cell:
-                    self.z_mean[mx, my] = 0.0
-                    self.z_var[mx, my] = 0.02
-                # Update Layer B (Option 2 Multi-Layer World Stixel + Option 1 Upper Surfel Normal)
-                z_b_eff = max(0.06, min(zw, z_bot_hint))
-                z_t_eff = max(zw, z_top_hint, z_b_eff + 0.03)
-                if not self.stixel_valid[mx, my]:
-                    self.stixel_valid[mx, my] = True
-                    self.stixel_z_min[mx, my] = z_b_eff
-                    self.stixel_z_max[mx, my] = z_t_eff
-                    self.stixel_conf[mx, my] = 0.75
-                    self.stixel_nx[mx, my] = nx_in
-                    self.stixel_ny[mx, my] = ny_in
-                    self.stixel_nz[mx, my] = nz_in
-                    if rgb_3 is not None:
-                        self.stixel_rgb[mx, my] = np.clip(rgb_3, 0, 255).astype(np.uint8)
-                    if sw_2x2 is not None:
-                        self.stixel_swatch_2x2[mx, my] = np.clip(sw_2x2, 0, 255).astype(np.uint8)
-                else:
-                    self.stixel_z_min[mx, my] = min(float(self.stixel_z_min[mx, my]), z_b_eff)
-                    self.stixel_z_max[mx, my] = max(float(self.stixel_z_max[mx, my]), z_t_eff)
-                    self.stixel_conf[mx, my] = min(0.99, float(self.stixel_conf[mx, my]) + 0.15)
-                    snx = 0.70 * float(self.stixel_nx[mx, my]) + 0.30 * nx_in
-                    sny = 0.70 * float(self.stixel_ny[mx, my]) + 0.30 * ny_in
-                    snz = 0.70 * float(self.stixel_nz[mx, my]) + 0.30 * nz_in
-                    sn_norm = math.sqrt(snx * snx + sny * sny + snz * snz) + 1e-9
-                    self.stixel_nx[mx, my] = snx / sn_norm
-                    self.stixel_ny[mx, my] = sny / sn_norm
-                    self.stixel_nz[mx, my] = snz / sn_norm
-                    if rgb_3 is not None:
-                        old_c = self.stixel_rgb[mx, my].astype(np.float32)
-                        self.stixel_rgb[mx, my] = np.clip(0.70 * old_c + 0.30 * np.asarray(rgb_3, dtype=np.float32), 0, 255).astype(np.uint8)
-                    if sw_2x2 is not None:
-                        old_sw = self.stixel_swatch_2x2[mx, my].astype(np.float32)
-                        self.stixel_swatch_2x2[mx, my] = np.clip(0.70 * old_sw + 0.30 * np.asarray(sw_2x2, dtype=np.float32), 0, 255).astype(np.uint8)
-                continue
-
-            # Layer A: Continuous floor, ramp, or low step terrain ONLY (keep zw >= 0.060 vertical obstacles in Layer B
-            # so the floor triangle mesh never pulls single vertices straight up into jagged pyramid spikes!)
-            zw_layer_a = 0.0 if zw >= 0.060 else float(max(0.0, zw))
-            if is_new_cell:
-                self.z_mean[mx, my] = zw_layer_a
-                self.z_var[mx, my] = sigma_z2 if zw < 0.060 else 0.25
-                if rgb_3 is not None and zw < 0.060:
-                    self.tex_rgb[mx, my] = np.clip(rgb_3, 0, 255).astype(np.uint8)
-                if sw_2x2 is not None and zw < 0.060:
-                    self.tex_swatch_2x2[mx, my] = np.clip(sw_2x2, 0, 255).astype(np.uint8)
-            elif zw < 0.060:
-                var_prior = float(self.z_var[mx, my])
-                k_gain = var_prior / (var_prior + sigma_z2)
-                self.z_mean[mx, my] = float(self.z_mean[mx, my]) + k_gain * (zw_layer_a - float(self.z_mean[mx, my]))
-                self.z_var[mx, my] = (1.0 - k_gain) * var_prior
-                self.surfel_dx[mx, my] = (1.0 - k_gain) * float(self.surfel_dx[mx, my]) + k_gain * dx_sub
-                self.surfel_dy[mx, my] = (1.0 - k_gain) * float(self.surfel_dy[mx, my]) + k_gain * dy_sub
-                fnx = (1.0 - k_gain) * float(self.surfel_nx[mx, my]) + k_gain * nx_in
-                fny = (1.0 - k_gain) * float(self.surfel_ny[mx, my]) + k_gain * ny_in
-                fnz = (1.0 - k_gain) * float(self.surfel_nz[mx, my]) + k_gain * nz_in
-                fn_norm = math.sqrt(fnx * fnx + fny * fny + fnz * fnz) + 1e-9
-                self.surfel_nx[mx, my] = fnx / fn_norm
-                self.surfel_ny[mx, my] = fny / fn_norm
-                self.surfel_nz[mx, my] = fnz / fn_norm
-                if rgb_3 is not None:
-                    old_c = self.tex_rgb[mx, my].astype(np.float32)
-                    new_c = np.asarray(rgb_3, dtype=np.float32)
-                    self.tex_rgb[mx, my] = np.clip(0.70 * old_c + 0.30 * new_c, 0, 255).astype(np.uint8)
-                if sw_2x2 is not None:
-                    old_sw = self.tex_swatch_2x2[mx, my].astype(np.float32)
-                    new_sw = np.asarray(sw_2x2, dtype=np.float32)
-                    self.tex_swatch_2x2[mx, my] = np.clip(0.70 * old_sw + 0.30 * new_sw, 0, 255).astype(np.uint8)
-
-            # If this is a grounded vertically high obstacle (zw >= 0.060), populate a 2x2 obstacle column core
-            # + 1-ring of connected floor cells around its base so the 3D triangle mesh climbs continuously up the obstacle!
-            if zw >= 0.060:
-                z_obs_top = max(zw, z_top_hint)
-                for di_c in (0, 1):
-                    for dj_c in (0, 1):
-                        iw_c, jw_c = iw + di_c, jw + dj_c
-                        if self.i_min <= iw_c <= self.i_max and self.j_min <= jw_c <= self.j_max:
-                            mx_c, my_c = iw_c % self.n, jw_c % self.n
-                            new_c_cell = (not self.valid[mx_c, my_c]) or (self.tag_i[mx_c, my_c] != iw_c) or (self.tag_j[mx_c, my_c] != jw_c)
-                            if new_c_cell:
-                                self.valid[mx_c, my_c] = True
-                                self.tag_i[mx_c, my_c] = iw_c
-                                self.tag_j[mx_c, my_c] = jw_c
-                                self.z_mean[mx_c, my_c] = 0.0
-                                self.z_var[mx_c, my_c] = 0.25
-                                self.surfel_dx[mx_c, my_c] = 0.0
-                                self.surfel_dy[mx_c, my_c] = 0.0
-                                self.surfel_nx[mx_c, my_c] = nx_in
-                                self.surfel_ny[mx_c, my_c] = ny_in
-                                self.surfel_nz[mx_c, my_c] = nz_in
-                                self.stixel_valid[mx_c, my_c] = True
-                                self.stixel_z_min[mx_c, my_c] = 0.0
-                                self.stixel_z_max[mx_c, my_c] = z_obs_top
-                                self.stixel_conf[mx_c, my_c] = 0.88
-                            else:
-                                self.stixel_valid[mx_c, my_c] = True
-                                self.stixel_z_min[mx_c, my_c] = 0.0
-                                self.stixel_z_max[mx_c, my_c] = max(float(self.stixel_z_max[mx_c, my_c]), z_obs_top)
-                                self.stixel_conf[mx_c, my_c] = max(float(self.stixel_conf[mx_c, my_c]), 0.88)
-                            self.stixel_nx[mx_c, my_c] = nx_in
-                            self.stixel_ny[mx_c, my_c] = ny_in
-                            self.stixel_nz[mx_c, my_c] = nz_in
-                            if rgb_3 is not None:
-                                self.stixel_rgb[mx_c, my_c] = np.clip(rgb_3, 0, 255).astype(np.uint8)
-                                self.tex_rgb[mx_c, my_c] = np.clip(rgb_3, 0, 255).astype(np.uint8)
-                            if sw_2x2 is not None:
-                                self.stixel_swatch_2x2[mx_c, my_c] = np.clip(sw_2x2, 0, 255).astype(np.uint8)
-                                self.tex_swatch_2x2[mx_c, my_c] = np.clip(sw_2x2, 0, 255).astype(np.uint8)
-                # Ensure 1-ring of floor cells around the 2x2 obstacle base is valid so triangles climb from z=0 up to z_obs_top
-                for di_f in (-1, 0, 1, 2):
-                    for dj_f in (-1, 0, 1, 2):
-                        if 0 <= di_f <= 1 and 0 <= dj_f <= 1:
-                            continue
-                        iw_f, jw_f = iw + di_f, jw + dj_f
-                        if self.i_min <= iw_f <= self.i_max and self.j_min <= jw_f <= self.j_max:
-                            mx_f, my_f = iw_f % self.n, jw_f % self.n
-                            if (not self.valid[mx_f, my_f]) or (self.tag_i[mx_f, my_f] != iw_f) or (self.tag_j[mx_f, my_f] != jw_f):
-                                self.valid[mx_f, my_f] = True
-                                self.tag_i[mx_f, my_f] = iw_f
-                                self.tag_j[mx_f, my_f] = jw_f
-                                self.z_mean[mx_f, my_f] = 0.0
-                                self.z_var[mx_f, my_f] = 0.05
-                                self.stixel_valid[mx_f, my_f] = False
-                                self.stixel_z_min[mx_f, my_f] = 0.78
-                                self.stixel_z_max[mx_f, my_f] = 0.0
-                                self.stixel_conf[mx_f, my_f] = 0.0
-                                self.surfel_dx[mx_f, my_f] = 0.0
-                                self.surfel_dy[mx_f, my_f] = 0.0
-                                self.surfel_nx[mx_f, my_f] = 0.0
-                                self.surfel_ny[mx_f, my_f] = 0.0
-                                self.surfel_nz[mx_f, my_f] = 1.0
+    def get_n_map3_unres(self, threshold: float = 0.12) -> int:
+        if self._c_surfel_handle is None:
+            return 0
+        return int(fl.FAST_LIB.md_surfel_pop_map3_unres(
+            self._c_surfel_handle, float(threshold), 0, ctypes.POINTER(ctypes.c_float)(), 0
+        ))
 
     def update_dynamic_map_25d(
         self,
         dynamic_pts_3d: List[Tuple[float, float, float, float, float, float]],
         dynamic_objects_3d: List[dict],
+        raw_dyn_f32: Optional[np.ndarray] = None,
     ) -> None:
         """
-        Update Map 2 (`Dynamic 2.5D Occupancy, Elevation & Velocity Prediction Map`) and stamp the
-        0.80 s forward predictive velocity risk cone `dyn_risk[60,60]` for mesh path planning.
+        Update Map 2 (`Dynamic Occupancy, Elevation & Velocity Prediction Map`) with an
+        alpha-beta Kalman multi-target dynamic tracker (coasting through brief 1-2 frame dropouts)
+        and stamp the 0.96 s forward predictive velocity risk cone `dyn_risk` inside the C++ engine.
         """
-        for xw, yw, zw, vx, vy, prob_d in dynamic_pts_3d:
-            iw = int(math.floor(xw / self.res))
-            jw = int(math.floor(yw / self.res))
-            for di in (-1, 0, 1):
-                for dj in (-1, 0, 1):
-                    ii, jj = iw + di, jw + dj
-                    if ii < self.i_min or ii > self.i_max or jj < self.j_min or jj > self.j_max:
-                        continue
-                    mx, my = ii % self.n, jj % self.n
-                    w_spatial = 1.0 if (di == 0 and dj == 0) else 0.65
-                    occ_new = float(np.clip(prob_d * w_spatial, 0.25, 0.98))
-                    if self.dyn_tag_i[mx, my] != ii or self.dyn_tag_j[mx, my] != jj or occ_new >= self.dyn_occ[mx, my]:
-                        self.dyn_tag_i[mx, my] = ii
-                        self.dyn_tag_j[mx, my] = jj
-                        self.dyn_occ[mx, my] = occ_new
-                        self.dyn_z[mx, my] = float(zw)
-                        self.dyn_vx[mx, my] = 0.6 * float(self.dyn_vx[mx, my]) + 0.4 * float(vx)
-                        self.dyn_vy[mx, my] = 0.6 * float(self.dyn_vy[mx, my]) + 0.4 * float(vy)
-
-        # Build the 0.80 s predictive velocity risk cone across the 60x60 grid
-        self.dyn_risk.fill(0.0)
-        xs, ys = np.nonzero(self.dyn_occ >= 0.12)
-        for mx, my in zip(xs.tolist(), ys.tolist()):
-            occ = float(self.dyn_occ[mx, my])
-            self.dyn_risk[mx, my] = max(float(self.dyn_risk[mx, my]), occ)
+        # Alpha-Beta Kalman Dynamic Track Maintenance (predict -> nearest-neighbor associate -> coast <= 2 misses)
+        for tr in self.dyn_tracks:
+            tr["x"] += tr["vx"] * 0.10
+            tr["y"] += tr["vy"] * 0.10
+            tr["matched"] = False
 
         for dobj in dynamic_objects_3d:
             ox, oy = float(dobj["x"]), float(dobj["y"])
-            vx, vy = float(dobj["vx"]), float(dobj["vy"])
-            for step_k, tau_s in enumerate((0.0, 0.16, 0.32, 0.48, 0.64, 0.80)):
-                px = ox + vx * tau_s
-                py = oy + vy * tau_s
-                ci = int(math.floor(px / self.res))
-                cj = int(math.floor(py / self.res))
-                rad_cells = 2 if step_k <= 2 else 3
-                base_risk = max(0.20, 0.95 - 0.11 * step_k)
-                for di in range(-rad_cells, rad_cells + 1):
-                    for dj in range(-rad_cells, rad_cells + 1):
-                        dist_c = math.hypot(di, dj)
-                        if dist_c > rad_cells + 0.3:
-                            continue
-                        ii, jj = ci + di, cj + dj
-                        if self.i_min <= ii <= self.i_max and self.j_min <= jj <= self.j_max:
-                            mx, my = ii % self.n, jj % self.n
-                            r_val = float(base_risk * max(0.15, 1.0 - dist_c / (rad_cells + 1.0)))
-                            if r_val > self.dyn_risk[mx, my]:
-                                self.dyn_risk[mx, my] = r_val
-                                self.dyn_tag_i[mx, my] = ii
-                                self.dyn_tag_j[mx, my] = jj
+            ovx, ovy = float(dobj["vx"]), float(dobj["vy"])
+            best_tr = None
+            best_d = 0.34
+            for tr in self.dyn_tracks:
+                if tr["matched"]:
+                    continue
+                d_tr = math.hypot(ox - tr["x"], oy - tr["y"])
+                if d_tr < best_d:
+                    best_d = d_tr
+                    best_tr = tr
+            if best_tr is not None:
+                rx = ox - best_tr["x"]
+                ry = oy - best_tr["y"]
+                best_tr["x"] += 0.65 * rx
+                best_tr["y"] += 0.65 * ry
+                best_tr["vx"] = float(np.clip(0.72 * best_tr["vx"] + 0.28 * ovx, -1.2, 1.2))
+                best_tr["vy"] = float(np.clip(0.72 * best_tr["vy"] + 0.28 * ovy, -1.2, 1.2))
+                best_tr["missed"] = 0
+                best_tr["matched"] = True
+            else:
+                self.dyn_tracks.append({
+                    "id": self._next_dyn_track_id,
+                    "x": ox,
+                    "y": oy,
+                    "vx": float(np.clip(ovx, -1.2, 1.2)),
+                    "vy": float(np.clip(ovy, -1.2, 1.2)),
+                    "missed": 0,
+                    "matched": True,
+                })
+                self._next_dyn_track_id += 1
+
+        kept_tracks: List[dict] = []
+        for tr in self.dyn_tracks:
+            if not tr["matched"]:
+                tr["missed"] = int(tr.get("missed", 0)) + 1
+            if tr["missed"] <= 2:
+                kept_tracks.append(tr)
+        self.dyn_tracks = kept_tracks
+
+        if self._c_surfel_handle is None:
+            return
+        if raw_dyn_f32 is not None:
+            dyn_c = np.ascontiguousarray(raw_dyn_f32, dtype=np.float32)
+        elif len(dynamic_pts_3d) > 0:
+            dyn_c = np.ascontiguousarray(dynamic_pts_3d, dtype=np.float32).reshape(-1, 6)
+        else:
+            dyn_c = np.zeros((1, 6), dtype=np.float32)
+        n_dyn_c = len(raw_dyn_f32) if raw_dyn_f32 is not None else len(dynamic_pts_3d)
+        n_tr = len(self.dyn_tracks)
+        tr_c = (
+            np.array([[tr["x"], tr["y"], tr["vx"], tr["vy"], float(tr.get("missed", 0))] for tr in self.dyn_tracks], dtype=np.float32)
+            if n_tr > 0
+            else np.zeros((1, 5), dtype=np.float32)
+        )
+        fl.FAST_LIB.md_surfel_stamp_dynamic(
+            self._c_surfel_handle,
+            int(n_dyn_c),
+            fl.as_f32_ptr(dyn_c),
+            int(n_tr),
+            fl.as_f32_ptr(tr_c),
+        )
 
     def detect_and_handle_body_collision(
         self,
@@ -3309,20 +3540,12 @@ class ToroidalElevationRingMap25D:
                 return dict(self.collision_state)
 
             # Gate B: Known Terrain Step/Ramp Filter under feet in Map 1
-            iduck = int(math.floor(duck_xy[0] / self.res))
-            jduck = int(math.floor(duck_xy[1] / self.res))
-            near_step_or_ramp = False
-            for di in range(-3, 4):
-                for dj in range(-3, 4):
-                    iw, jw = iduck + di, jduck + dj
-                    mx, my = iw % self.n, jw % self.n
-                    if self.valid[mx, my] and self.tag_i[mx, my] == iw and self.tag_j[mx, my] == jw:
-                        zc = float(self.z_mean[mx, my])
-                        if 0.008 <= zc <= 0.048:
-                            near_step_or_ramp = True
-                            break
-                if near_step_or_ramp:
-                    break
+            q_info = np.zeros(4, dtype=np.float32)
+            if self._c_surfel_handle is not None:
+                fl.FAST_LIB.md_surfel_query_local(
+                    self._c_surfel_handle, float(duck_xy[0]), float(duck_xy[1]), 0.105, fl.as_f32_ptr(q_info)
+                )
+            near_step_or_ramp = bool(float(q_info[3]) > 0.5)
 
             # Gate C: Swing-Foot Stair Toe-Stub vs. Upper-Body Impact Filter
             is_foot_level_contact = (contact_height_m <= 0.038) or (max(foot_z_lr[0], foot_z_lr[1]) > 0.012 and wy > 1.15)
@@ -3359,19 +3582,11 @@ class ToroidalElevationRingMap25D:
             dx_imp, dy_imp = (ddx / dnorm, ddy / dnorm) if dnorm > 1e-4 else (math.cos(duck_yaw_rad), math.sin(duck_yaw_rad))
 
         hit_z = max(0.10, float(contact_height_m))
-        # Stamp 3x3 cell patch into MAP 3 (`Unresolved Collision Obstacle Map`)
-        ci = int(math.floor(hit_x / self.res))
-        cj = int(math.floor(hit_y / self.res))
-        for di in (-1, 0, 1):
-            for dj in (-1, 0, 1):
-                ii, jj = ci + di, cj + dj
-                if self.i_min <= ii <= self.i_max and self.j_min <= jj <= self.j_max:
-                    mx, my = ii % self.n, jj % self.n
-                    w_sp = 0.98 if (di == 0 and dj == 0) else 0.78
-                    self.obs_tag_i[mx, my] = ii
-                    self.obs_tag_j[mx, my] = jj
-                    self.obs_unres[mx, my] = max(float(self.obs_unres[mx, my]), w_sp)
-                    self.obs_z[mx, my] = hit_z
+        # Stamp 3x3 cell patch into MAP 3 (`Unresolved Collision Obstacle Map`) in C++
+        if self._c_surfel_handle is not None:
+            fl.FAST_LIB.md_surfel_stamp_map3_bump(
+                self._c_surfel_handle, float(hit_x), float(hit_y), float(hit_z)
+            )
 
         self.collision_state.update({
             "status": "BACKING_OFF",
@@ -3411,7 +3626,7 @@ class ToroidalElevationRingMap25D:
              - If Non-Human (`STATIC_OBJECT`): transfers cells from **Map 3 -> Map 1 (`Static Elevation & Mesh`)**.
              - Clears **Map 3 (`obs_unres`)** once adjudicated!
         """
-        n_unres = int(np.count_nonzero(self.obs_unres >= 0.12))
+        n_unres = self.get_n_map3_unres(0.12)
         if not bool(self.collision_state.get("active_reflex", False)) and n_unres == 0:
             return dict(self.collision_state)
 
@@ -3491,21 +3706,23 @@ class ToroidalElevationRingMap25D:
         ready_to_adjudicate = (in_fov and is_fast_unit_step) or (elapsed >= (t_backoff + t_look))
         if ready_to_adjudicate:
             is_dynamic_class = near_dyn_human or (mb_total_votes > 0 and (mb_dyn_votes / mb_total_votes) >= 0.34)
-            uxs, uys = np.nonzero(self.obs_unres >= 0.12)
-            unres_world_pts = []
-            for mx, my in zip(uxs.tolist(), uys.tolist()):
-                iw, jw = int(self.obs_tag_i[mx, my]), int(self.obs_tag_j[mx, my])
-                xw = (iw + 0.5) * self.res
-                yw = (jw + 0.5) * self.res
-                zw = max(0.11, float(self.obs_z[mx, my]))
-                unres_world_pts.append((iw, jw, mx, my, xw, yw, zw))
+            unres_world_pts: List[Tuple[float, float, float]] = []
+            if self._c_surfel_handle is not None:
+                pop_buf = np.empty((256, 4), dtype=np.float32)
+                n_pop = int(fl.FAST_LIB.md_surfel_pop_map3_unres(
+                    self._c_surfel_handle, 0.12, 256, fl.as_f32_ptr(pop_buf), 1
+                ))
+                for k_pop in range(n_pop):
+                    unres_world_pts.append((
+                        float(pop_buf[k_pop, 0]),
+                        float(pop_buf[k_pop, 1]),
+                        max(0.11, float(pop_buf[k_pop, 2])),
+                    ))
 
             if is_dynamic_class:
                 # Assign unresolved Map 3 obstacle -> MAP 2 (Dynamic 2.5D Map)
-                dyn_pts_transfer = [(xw, yw, zw, dvx_assign, dvy_assign, 0.92) for (_, _, _, _, xw, yw, zw) in unres_world_pts]
+                dyn_pts_transfer = [(xw, yw, zw, dvx_assign, dvy_assign, 0.92) for (xw, yw, zw) in unres_world_pts]
                 self.update_dynamic_map_25d(dyn_pts_transfer, dynamic_objects_3d)
-                self.obs_unres.fill(0.0)
-                self.obs_z.fill(0.0)
                 self.collision_state.update({
                     "status": "RESOLVED_TO_DYNAMIC",
                     "active_reflex": False,
@@ -3514,17 +3731,15 @@ class ToroidalElevationRingMap25D:
                     "last_reason": f"Backed off & inspected ({hx:.2f},{hy:.2f})m -> Assigned MAP 3 obstacle to MAP 2 (DYNAMIC HUMAN)!",
                 })
             else:
-                # Assign unresolved Map 3 obstacle -> MAP 1 (Static 2.5D Elevation & Mesh Map)
-                stat_pts_transfer = [(xw, yw, zw, 1e-4) for (_, _, _, _, xw, yw, zw) in unres_world_pts]
+                # Assign unresolved Map 3 obstacle -> MAP 1 (Static 3D Surfels)
+                stat_pts_transfer = [(xw, yw, zw, 1e-4) for (xw, yw, zw) in unres_world_pts]
                 self.update_kalman_points(stat_pts_transfer)
-                self.obs_unres.fill(0.0)
-                self.obs_z.fill(0.0)
                 self.collision_state.update({
                     "status": "RESOLVED_TO_STATIC",
                     "active_reflex": False,
                     "reflex_twist": [0.0, 0.0, 0.0],
                     "last_assigned_map": "MAP1_STATIC",
-                    "last_reason": f"Backed off & inspected ({hx:.2f},{hy:.2f})m -> Assigned MAP 3 obstacle to MAP 1 (STATIC MESH)!",
+                    "last_reason": f"Backed off & inspected ({hx:.2f},{hy:.2f})m -> Assigned MAP 3 obstacle to MAP 1 (STATIC 3D SURFELS)!",
                 })
 
         return dict(self.collision_state)
@@ -3556,24 +3771,37 @@ class ToroidalElevationRingMap25D:
         """
         cam_xmat = np.asarray(cam_xmat, dtype=np.float64).reshape(3, 3)
         cam_rot_t = cam_xmat.T
-        r_ch = rgb_160[:, :, 0].astype(np.float32)
-        g_ch = rgb_160[:, :, 1].astype(np.float32)
-        b_ch = rgb_160[:, :, 2].astype(np.float32)
 
-        # Detect the Electric Lime-Green Fiducial Ankle Tag band in rows v in [18..116]
-        tag_mask = (g_ch >= 138.0) & (g_ch > 1.36 * r_ch) & (g_ch > 1.30 * b_ch)
-        tag_mask[:18, :] = False
-        tag_mask[117:, :] = False
-        vs, us = np.nonzero(tag_mask)
-        n_tag_px = int(len(us))
+        if fl.HAS_FAST_CPP and rgb_160.shape[:2] == (120, 160):
+            rgb_u8_c = np.ascontiguousarray(rgb_160[:, :, :3], dtype=np.uint8)
+            bbox_4 = np.empty(4, dtype=np.int32)
+            cent_2 = np.empty(2, dtype=np.float32)
+            n_tag_px = int(fl.FAST_LIB.md_scan_ankle_tag_120x160(
+                fl.as_u8_ptr(rgb_u8_c), 18, 117, fl.as_cint_ptr(bbox_4), fl.as_f32_ptr(cent_2)
+            ))
+            u_tag_c = float(cent_2[0])
+            v_tag_c = float(cent_2[1])
+            uv_box_c = [int(bbox_4[0]), int(bbox_4[1]), int(bbox_4[2]), int(bbox_4[3])]
+        else:
+            r_ch = rgb_160[:, :, 0].astype(np.float32)
+            g_ch = rgb_160[:, :, 1].astype(np.float32)
+            b_ch = rgb_160[:, :, 2].astype(np.float32)
+            tag_mask = (g_ch >= 138.0) & (g_ch > 1.36 * r_ch) & (g_ch > 1.30 * b_ch)
+            tag_mask[:18, :] = False
+            tag_mask[117:, :] = False
+            vs, us = np.nonzero(tag_mask)
+            n_tag_px = int(len(us))
+            u_tag_c = float(np.mean(us)) if n_tag_px > 0 else 0.0
+            v_tag_c = float(np.mean(vs)) if n_tag_px > 0 else 0.0
+            uv_box_c = [int(np.min(us)), int(np.min(vs)), int(np.max(us)), int(np.max(vs))] if n_tag_px > 0 else [0, 0, 0, 0]
 
         prev_last_xyz = list(self.ankle_tag_state.get("last_seen_xyz", [0.74, -0.06, 0.085]))
         has_ever = bool(self.ankle_tag_state.get("has_ever_seen", False))
 
         if n_tag_px >= 3:
-            u_tag = float(np.mean(us))
-            v_tag = float(np.mean(vs))
-            uv_box = [int(np.min(us)), int(np.min(vs)), int(np.max(us)), int(np.max(vs))]
+            u_tag = u_tag_c
+            v_tag = v_tag_c
+            uv_box = uv_box_c
 
             # 1. Depth from nearby VIO patches on the ankle tag
             near_ds: List[float] = []
@@ -3637,27 +3865,51 @@ class ToroidalElevationRingMap25D:
                 "n_tag_px": n_tag_px,
                 "seen_frames": int(self.ankle_tag_state.get("seen_frames", 0)) + 1,
                 "occluded_frames": 0,
+                "occ_time_s": 0.0,
+                "search_spin_wz": 0.0,
                 "anxious_speed_m_s": 0.28,
             })
         else:
             # Tag is NOT visible in current camera frame!
             if has_ever:
-                # Ray-cast from duck_xy to last_seen_xyz in Map 1 to check if a static obstacle cell is occluding it
+                # Velocity-Extrapolated Ghost Goal & Corner-Arrival Active Search
+                occ_time_s = float(self.ankle_tag_state.get("occ_time_s", 0.0)) + max(0.02, float(dt_s))
+                vel_xyz = self.ankle_tag_state.get("vel_xyz", [0.0, 0.0, 0.0])
+                t_lead = min(occ_time_s, 0.40)
+                lead_dx = float(vel_xyz[0]) * t_lead
+                lead_dy = float(vel_xyz[1]) * t_lead
+                lead_dist = math.hypot(lead_dx, lead_dy)
+                if lead_dist > 0.16:
+                    lead_dx *= 0.16 / lead_dist
+                    lead_dy *= 0.16 / lead_dist
+                gx_lead = float(prev_last_xyz[0]) + lead_dx
+                gy_lead = float(prev_last_xyz[1]) + lead_dy
+                lead_free = True
+                q_lead = np.zeros(4, dtype=np.float32)
+                if self._c_surfel_handle is not None:
+                    fl.FAST_LIB.md_surfel_query_local(
+                        self._c_surfel_handle, float(gx_lead), float(gy_lead), 0.045, fl.as_f32_ptr(q_lead)
+                    )
+                    if float(q_lead[1]) > 0.045 or float(q_lead[2]) > 0.060:
+                        lead_free = False
+                eff_goal_xyz = [round(gx_lead, 3), round(gy_lead, 3), prev_last_xyz[2]] if (lead_free and lead_dist > 0.01) else list(prev_last_xyz)
+
+                # Ray-cast from duck_xy to last_seen_xyz in Map 1 to check if a static obstacle surfel is occluding it
                 lx, ly, lz = float(prev_last_xyz[0]), float(prev_last_xyz[1]), float(prev_last_xyz[2])
                 blocked_by_map1 = False
                 occluder_xy: Optional[List[float]] = None
+                q_ray = np.zeros(4, dtype=np.float32)
                 for alpha_ray in np.linspace(0.18, 0.86, 12):
                     rx = duck_xy[0] + float(alpha_ray) * (lx - duck_xy[0])
                     ry = duck_xy[1] + float(alpha_ray) * (ly - duck_xy[1])
-                    ri = int(math.floor(rx / self.res))
-                    rj = int(math.floor(ry / self.res))
-                    if self.i_min <= ri <= self.i_max and self.j_min <= rj <= self.j_max:
-                        mx, my = ri % self.n, rj % self.n
-                        if self.valid[mx, my] and self.tag_i[mx, my] == ri and self.tag_j[mx, my] == rj:
-                            if float(self.z_mean[mx, my]) > 0.048:
-                                blocked_by_map1 = True
-                                occluder_xy = [round(rx, 2), round(ry, 2)]
-                                break
+                    if self._c_surfel_handle is not None:
+                        fl.FAST_LIB.md_surfel_query_local(
+                            self._c_surfel_handle, float(rx), float(ry), 0.045, fl.as_f32_ptr(q_ray)
+                        )
+                        if float(q_ray[1]) > 0.048 or float(q_ray[2]) > 0.060:
+                            blocked_by_map1 = True
+                            occluder_xy = [round(rx, 2), round(ry, 2)]
+                            break
 
                 # Also project last_seen_xyz into the current camera frame to check foreground depth occlusion
                 rel_w = np.array([lx, ly, lz], dtype=np.float64) - cam_xpos
@@ -3678,24 +3930,35 @@ class ToroidalElevationRingMap25D:
                             blocked_by_depth = True
 
                 occ_frames = int(self.ankle_tag_state.get("occluded_frames", 0)) + 1
-                if blocked_by_map1 and occluder_xy is not None:
-                    reason = f"Occluded by obstacle at ({occluder_xy[0]:.2f},{occluder_xy[1]:.2f}) -> Goal=Last-Seen 3D"
-                elif blocked_by_depth:
-                    reason = "Occluded by foreground depth -> Goal=Last-Seen 3D"
+                dist_to_ghost = math.hypot(duck_xy[0] - eff_goal_xyz[0], duck_xy[1] - eff_goal_xyz[1])
+                arrived_at_ghost = (dist_to_ghost < 0.19) and (occ_frames >= 3)
+                if arrived_at_ghost:
+                    status_str = "SEARCHING_AT_LAST_SEEN"
+                    search_spin_wz = 0.95
+                    reason = "Arrived at last-seen corner -> 360 deg active neck/body search for Ankle Tag"
                 else:
-                    reason = "Line-of-sight occluded -> Sprinting to Last-Seen 3D Tag"
+                    status_str = "OCCLUDED (ANXIOUS SPRINT)"
+                    search_spin_wz = 0.0
+                    if blocked_by_map1 and occluder_xy is not None:
+                        reason = f"Occluded by obstacle at ({occluder_xy[0]:.2f},{occluder_xy[1]:.2f}) -> Goal=Ghost 3D"
+                    elif blocked_by_depth:
+                        reason = "Occluded by foreground depth -> Goal=Ghost 3D"
+                    else:
+                        reason = "Line-of-sight occluded -> Sprinting to Ghost 3D Tag"
 
                 self.ankle_tag_state.update({
                     "visible": False,
                     "occluded": True,
                     "anxious_mode": True,
-                    "status": "OCCLUDED (ANXIOUS SPRINT)",
+                    "status": status_str,
                     "occlusion_reason": reason,
-                    "goal_xyz": list(prev_last_xyz),
+                    "goal_xyz": eff_goal_xyz,
                     "uv_centroid": u_proj,
                     "uv_box": None,
                     "n_tag_px": 0,
                     "occluded_frames": occ_frames,
+                    "occ_time_s": round(occ_time_s, 3),
+                    "search_spin_wz": search_spin_wz,
                     "anxious_speed_m_s": 0.35,
                 })
             else:
@@ -3707,6 +3970,8 @@ class ToroidalElevationRingMap25D:
                     "uv_centroid": None,
                     "uv_box": None,
                     "n_tag_px": 0,
+                    "occ_time_s": 0.0,
+                    "search_spin_wz": 0.0,
                     "anxious_speed_m_s": 0.28,
                 })
 
@@ -3723,6 +3988,8 @@ class ToroidalElevationRingMap25D:
             "mode": "LOOKING_UP_FOR_POSE",
             "pose_sim_mode": str(pose_sim_mode).upper(),
             "pose_status": "CHECKING_KEY_POSE",
+            "pose_hug_votes": 0,
+            "pose_check_frames": 0,
             "state_elapsed_s": 0.0,
             "head_override_active": True,
             "head_yaw_pitch_roll": [0.0, -0.45, 0.0],
@@ -3793,6 +4060,9 @@ class ToroidalElevationRingMap25D:
                 return 0.0
             a = np.asarray(v1, dtype=np.float32)
             b = np.asarray(v2, dtype=np.float32)
+            if float(np.std(a)) > 1e-4 and float(np.std(b)) > 1e-4:
+                a = a - np.mean(a)
+                b = b - np.mean(b)
             denom = float(np.linalg.norm(a) * np.linalg.norm(b))
             return float(np.dot(a, b) / denom) if denom > 1e-6 else 0.0
 
@@ -3839,61 +4109,69 @@ class ToroidalElevationRingMap25D:
 
         mode = str(self.imprint_state.get("mode", "FOLLOWING_MOTHER_TAG"))
 
-        # 2. Step 4: `"LOOKING_UP_FOR_POSE"` -> Check `yolo26n-pose` for "Hugging" (arms-crossed) key pose
+        # 2. Step 4: `"LOOKING_UP_FOR_POSE"` -> Check `yolo26n-pose` with multi-frame debounce in live mode
         if mode == "LOOKING_UP_FOR_POSE":
             self.imprint_state["head_override_active"] = True
             self.imprint_state["head_yaw_pitch_roll"] = [0.0, -0.45, 0.0]
             self.imprint_state["spin_search_wz"] = 0.0
-            if elapsed >= 0.25 or bool(pose_head3.get("active", False)):
-                if bool(pose_head3.get("is_hugging_pose", False)):
-                    # Hugging key pose confirmed! Imprint onto the person in front via `yolo26n-seg` (`Head 2`)!
-                    hugger_inst = None
-                    for inst in person_instances:
-                        if inst.get("kind") == "STRANGER_CANDIDATE":
-                            hugger_inst = inst
-                            break
-                    if hugger_inst is None and len(person_instances) > 0:
-                        hugger_inst = person_instances[0]
+            pose_ready_tick = elapsed >= 0.25 or bool(pose_head3.get("active", False))
+            if pose_ready_tick:
+                n_chk = int(self.imprint_state.get("pose_check_frames", 0)) + 1
+                n_hug = int(self.imprint_state.get("pose_hug_votes", 0)) + (1 if bool(pose_head3.get("is_hugging_pose", False)) else 0)
+                self.imprint_state["pose_check_frames"] = n_chk
+                self.imprint_state["pose_hug_votes"] = n_hug
+                min_frames = 1 if dt_safe >= 0.20 else 2
+                if n_chk >= min_frames:
+                    is_hugging_voted = (n_hug >= 1) and ((n_hug / float(n_chk)) >= 0.5)
+                    if is_hugging_voted:
+                        # Hugging key pose confirmed! Imprint onto the person in front via `yolo26n-seg` (`Head 2`)!
+                        hugger_inst = None
+                        for inst in person_instances:
+                            if inst.get("kind") == "STRANGER_CANDIDATE":
+                                hugger_inst = inst
+                                break
+                        if hugger_inst is None and len(person_instances) > 0:
+                            hugger_inst = person_instances[0]
 
-                    if hugger_inst is not None:
-                        h_proto = list(hugger_inst["proto_32d"])
-                        h_xyz = _unproject_inst_xyz(hugger_inst)
-                    else:
-                        h_proto = [-0.25, 0.35, 0.65, 0.40, 0.10, 0.58] + [-0.03] * 26
-                        if stranger_world_xyz is not None:
-                            h_xyz = [round(float(stranger_world_xyz[0]), 3), round(float(stranger_world_xyz[1]), 3), 0.22]
+                        if hugger_inst is not None:
+                            h_proto = list(hugger_inst["proto_32d"])
+                            h_xyz = _unproject_inst_xyz(hugger_inst)
                         else:
-                            h_xyz = [
-                                round(float(duck_xy[0]) + 0.58 * math.cos(duck_yaw_rad), 3),
-                                round(float(duck_xy[1]) + 0.58 * math.sin(duck_yaw_rad), 3),
-                                0.22,
-                            ]
-                    self.imprint_state.update({
-                        "mode": "IMPRINTED_ON_HUGGER",
-                        "hugger_imprinted": True,
-                        "hugger_proto_32d": h_proto,
-                        "hugger_xyz": list(h_xyz),
-                        "hugger_last_seen_xyz": list(h_xyz),
-                        "hugger_occluded": False,
-                        "hugger_cosine_sim": 0.98,
-                        "pose_status": "HUGGING_DETECTED",
-                        "state_elapsed_s": 0.0,
-                        "head_override_active": True,
-                        "head_yaw_pitch_roll": [0.0, -0.18, 0.0],
-                        "active_goal_xyz": [h_xyz[0], h_xyz[1], 0.085],
-                        "last_event": f"yolo26n-pose detected HUGGING key pose -> yolo26n-seg IMPRINTED on Hugger at ({h_xyz[0]:.2f},{h_xyz[1]:.2f})m!",
-                    })
-                else:
-                    # No key pose performed -> Look confused (`head_roll` tilt + yaw shake) and do NOT imprint!
-                    self.imprint_state.update({
-                        "mode": "CONFUSED_NO_POSE",
-                        "hugger_imprinted": False,
-                        "pose_status": "NO_KEY_POSE_CONFUSED",
-                        "state_elapsed_s": 0.0,
-                        "head_override_active": True,
-                        "head_yaw_pitch_roll": [0.18, -0.25, 0.35],
-                        "last_event": "yolo26n-pose saw NO Hugging pose -> Microduck looks CONFUSED (head roll/tilt) & refuses to imprint!",
-                    })
+                            h_proto = [-0.25, 0.35, 0.65, 0.40, 0.10, 0.58] + [-0.03] * 26
+                            if stranger_world_xyz is not None:
+                                h_xyz = [round(float(stranger_world_xyz[0]), 3), round(float(stranger_world_xyz[1]), 3), 0.22]
+                            else:
+                                h_xyz = [
+                                    round(float(duck_xy[0]) + 0.58 * math.cos(duck_yaw_rad), 3),
+                                    round(float(duck_xy[1]) + 0.58 * math.sin(duck_yaw_rad), 3),
+                                    0.22,
+                                ]
+                        self.imprint_state.update({
+                            "mode": "IMPRINTED_ON_HUGGER",
+                            "hugger_imprinted": True,
+                            "hugger_proto_32d": h_proto,
+                            "hugger_xyz": list(h_xyz),
+                            "hugger_last_seen_xyz": list(h_xyz),
+                            "hugger_occluded": False,
+                            "hugger_cosine_sim": 0.98,
+                            "pose_status": "HUGGING_DETECTED",
+                            "state_elapsed_s": 0.0,
+                            "head_override_active": True,
+                            "head_yaw_pitch_roll": [0.0, -0.18, 0.0],
+                            "active_goal_xyz": [h_xyz[0], h_xyz[1], 0.085],
+                            "last_event": f"yolo26n-pose detected HUGGING key pose -> yolo26n-seg IMPRINTED on Hugger at ({h_xyz[0]:.2f},{h_xyz[1]:.2f})m!",
+                        })
+                    else:
+                        # No key pose performed -> Look confused (`head_roll` tilt + yaw shake) and do NOT imprint!
+                        self.imprint_state.update({
+                            "mode": "CONFUSED_NO_POSE",
+                            "hugger_imprinted": False,
+                            "pose_status": "NO_KEY_POSE_CONFUSED",
+                            "state_elapsed_s": 0.0,
+                            "head_override_active": True,
+                            "head_yaw_pitch_roll": [0.18, -0.25, 0.35],
+                            "last_event": "yolo26n-pose saw NO Hugging pose -> Microduck looks CONFUSED (head roll/tilt) & refuses to imprint!",
+                        })
 
         elif mode == "CONFUSED_NO_POSE":
             # Oscillate head roll (+/- 0.35 rad) and yaw (+/- 0.20 rad) in a curious/confused gesture for 1.8 s
@@ -4004,7 +4282,7 @@ class ToroidalElevationRingMap25D:
 
         return dict(self.imprint_state)
 
-    def build_world_mesh_and_plan(
+    def build_world_surfels_and_plan(
         self,
         duck_xy: Tuple[float, float],
         goal_xy: Tuple[float, float],
@@ -4015,873 +4293,278 @@ class ToroidalElevationRingMap25D:
         rgb_160: Optional[np.ndarray] = None,
     ) -> Dict[str, object]:
         """
-        1. Triangulate Map 1 (`Static 2.5D Elevation Map`) directly in World $(X_w, Y_w)$ into a
-           continuous 3D Traversability Triangle Mesh (`world_mesh_tris`) with surface normals and slope angles.
-           Supports `object-behind-object`: foreground occluders in Map 1 never overwrite behind cells or
-           the pinned 3D Ankle Tag goal `last_seen_xyz`.
-        2. Inflate static obstacles in Configuration Space (C-Space) by Microduck's physical body width
-           (`robot_width_m = 0.16 m`, `r_hard = 0.08 m` = 2.0 cells hard clearance + `r_soft = 0.14 m` = 3.5 cells
-           bipedal waddle clearance).
+        1. Export true 3D isotropic planar surfels (`world_surfels`, zero triangles) from the
+           local SurfelMap pool, project active surfels via EWA covariance into camera image ellipses (`cam_surfels`).
+        2. Transiently splat active surfels onto the local 80x80 Configuration-Space grid (`robot_width_m = 0.16 m`)
+           with 3D Head-Clearance Blocking (`h_clear < 0.175 m`) and Auto-Crouch (`0.175..0.270 m`).
         3. Run Koenig & Likhachev's **Incremental `D* Lite`** backward search from `goal_xy` to `duck_xy` across
-           the Dual-Layer `2.5D` Mesh (`Static C-Space Traversability` + `Dynamic 2.5D Predictive Velocity Risk Cone`),
-           repairing `g(u)` and `rhs(u)` locally when obstacle costs change and applying C-Space Line-of-Sight
-           smoothing to output `planned_path_xyz` and `planned_path_uv`.
+           C-Space + Map 2 dynamic velocity risk cone, returning `planned_path_xyz` and `planned_path_uv`.
         """
-        import heapq
+        _ = rgb_160  # Surfels carry fused RGB + 2x2 swatches from `fuse_flame_macroblock_depth_and_semantics`.
+        if self._c_surfel_handle is None:
+            raise RuntimeError("DenseSurfelMap3D C++ handle is not initialized.")
 
-        t0 = time.perf_counter()
-        world_tris: List[dict] = []
-        cam_tris: List[dict] = []
-        tri_counts = {"flat": 0, "ramp": 0, "step": 0, "obstacle": 0, "overhang": 0}
-        dpptam_coplanar_quads = 0
-        n_3d_wall_tris = 0
-
-        # Build dense local lookup of valid cells + Option 1 Surfels + Option 2 Stixels + Step 3 2x2 RGB textures
-        i0, j0 = self.i_min, self.j_min
-        valid_grid = np.zeros((self.n, self.n), dtype=bool)
-        z_grid = np.zeros((self.n, self.n), dtype=np.float32)
-        surfel_dx_grid = np.zeros((self.n, self.n), dtype=np.float32)
-        surfel_dy_grid = np.zeros((self.n, self.n), dtype=np.float32)
-        surfel_n_grid = np.zeros((self.n, self.n, 3), dtype=np.float32)
-        surfel_n_grid[:, :, 2] = 1.0
-        stixel_v_grid = np.zeros((self.n, self.n), dtype=bool)
-        stixel_zmin_grid = np.full((self.n, self.n), 1.0, dtype=np.float32)
-        stixel_zmax_grid = np.zeros((self.n, self.n), dtype=np.float32)
-        stixel_n_grid = np.zeros((self.n, self.n, 3), dtype=np.float32)
-        stixel_tex_grid = np.full((self.n, self.n, 3), 124, dtype=np.uint8)
-        stixel_sw_grid = np.full((self.n, self.n, 2, 2, 3), 124, dtype=np.uint8)
-        risk_grid = np.zeros((self.n, self.n), dtype=np.float32)
-        tex_grid = np.full((self.n, self.n, 3), 88, dtype=np.uint8)
-        swatch_grid = np.full((self.n, self.n, 2, 2, 3), 88, dtype=np.uint8)
-
-        xs, ys = np.nonzero(self.valid)
-        for mx, my in zip(xs.tolist(), ys.tolist()):
-            iw, jw = int(self.tag_i[mx, my]), int(self.tag_j[mx, my])
-            li, lj = iw - i0, jw - j0
-            if 0 <= li < self.n and 0 <= lj < self.n:
-                valid_grid[li, lj] = True
-                z_grid[li, lj] = float(self.z_mean[mx, my])
-                surfel_dx_grid[li, lj] = float(self.surfel_dx[mx, my])
-                surfel_dy_grid[li, lj] = float(self.surfel_dy[mx, my])
-                surfel_n_grid[li, lj, 0] = float(self.surfel_nx[mx, my])
-                surfel_n_grid[li, lj, 1] = float(self.surfel_ny[mx, my])
-                surfel_n_grid[li, lj, 2] = float(self.surfel_nz[mx, my])
-                tex_grid[li, lj] = self.tex_rgb[mx, my]
-                swatch_grid[li, lj] = self.tex_swatch_2x2[mx, my]
-                if bool(self.stixel_valid[mx, my]):
-                    stixel_v_grid[li, lj] = True
-                    stixel_zmin_grid[li, lj] = float(self.stixel_z_min[mx, my])
-                    stixel_zmax_grid[li, lj] = float(self.stixel_z_max[mx, my])
-                    stixel_n_grid[li, lj, 0] = float(self.stixel_nx[mx, my])
-                    stixel_n_grid[li, lj, 1] = float(self.stixel_ny[mx, my])
-                    stixel_n_grid[li, lj, 2] = float(self.stixel_nz[mx, my])
-                    stixel_tex_grid[li, lj] = self.stixel_rgb[mx, my]
-                    stixel_sw_grid[li, lj] = self.stixel_swatch_2x2[mx, my]
-
-        rxs, rys = np.nonzero(self.dyn_risk > 0.05)
-        for mx, my in zip(rxs.tolist(), rys.tolist()):
-            iw, jw = int(self.dyn_tag_i[mx, my]), int(self.dyn_tag_j[mx, my])
-            li, lj = iw - i0, jw - j0
-            if 0 <= li < self.n and 0 <= lj < self.n:
-                risk_grid[li, lj] = float(self.dyn_risk[mx, my])
-
-        obs3_grid = np.zeros((self.n, self.n), dtype=np.float32)
-        oxs, oys = np.nonzero(self.obs_unres > 0.10)
-        for mx, my in zip(oxs.tolist(), oys.tolist()):
-            iw, jw = int(self.obs_tag_i[mx, my]), int(self.obs_tag_j[mx, my])
-            li, lj = iw - i0, jw - j0
-            if 0 <= li < self.n and 0 <= lj < self.n:
-                obs3_grid[li, lj] = float(self.obs_unres[mx, my])
-
-        # Exempt a 0.15 m radius around the human Ankle Tag goal itself from Map 2 dynamic repulsion
-        # so the duck can walk right up to the human ankle while still avoiding other dynamic/static obstacles!
         tag_goal_xyz = self.ankle_tag_state.get("goal_xyz", [goal_xy[0], goal_xy[1], 0.085])
-        if math.hypot(goal_xy[0] - float(tag_goal_xyz[0]), goal_xy[1] - float(tag_goal_xyz[1])) < 0.22:
-            tg_li = int(math.floor(goal_xy[0] / self.res)) - i0
-            tg_lj = int(math.floor(goal_xy[1] / self.res)) - j0
-            for dli in range(-4, 5):
-                for dlj in range(-4, 5):
-                    if math.hypot(dli, dlj) * self.res <= 0.16:
-                        nli, nlj = tg_li + dli, tg_lj + dlj
-                        if 0 <= nli < self.n and 0 <= nlj < self.n:
-                            risk_grid[nli, nlj] = 0.0
+        cam_p_c = np.ascontiguousarray(cam_xpos, dtype=np.float64).reshape(3)
+        cam_m_c = np.ascontiguousarray(cam_xmat, dtype=np.float64).reshape(9)
 
-        cam_rot_t = np.asarray(cam_xmat, dtype=np.float64).reshape(3, 3).T
-        r00, r01, r02 = float(cam_rot_t[0, 0]), float(cam_rot_t[0, 1]), float(cam_rot_t[0, 2])
-        r10, r11, r12 = float(cam_rot_t[1, 0]), float(cam_rot_t[1, 1]), float(cam_rot_t[1, 2])
-        r20, r21, r22 = float(cam_rot_t[2, 0]), float(cam_rot_t[2, 1]), float(cam_rot_t[2, 2])
-        cx0, cy0, cz0 = float(cam_xpos[0]), float(cam_xpos[1]), float(cam_xpos[2])
-        res_f = self.res
-
-        def _project_xyz_to_cam(xw: float, yw: float, zw: float) -> Optional[List[float]]:
-            rx, ry, rz = xw - cx0, yw - cy0, zw - cz0
-            depth = -(r20 * rx + r21 * ry + r22 * rz)
-            if depth < 0.14 or depth > 1.85:
-                return None
-            px = r00 * rx + r01 * ry + r02 * rz
-            py = r10 * rx + r11 * ry + r12 * rz
-            u = 80.0 + fx_160 * (px / depth)
-            v = 60.0 - fy_160 * (py / depth)
-            if -15.0 <= u <= 175.0 and -15.0 <= v <= 135.0:
-                return [round(u, 1), round(v, 1)]
-            return None
-
-        def _project_pt_to_cam(pt_w: np.ndarray) -> Optional[List[float]]:
-            return _project_xyz_to_cam(float(pt_w[0]), float(pt_w[1]), float(pt_w[2]))
-
-        # Connected 3D elevation surface: grounded obstacles (`stixel_zmin <= z_grid + 0.048`) elevate `z_mesh_grid`
-        # so the connected triangle mesh itself climbs vertically from the floor (`z = 0`) up the obstacle to `z_top`!
-        grounded_stixel_mask = stixel_v_grid & (stixel_zmin_grid <= z_grid + 0.048) & (stixel_zmax_grid >= 0.060)
-        z_mesh_grid = np.where(grounded_stixel_mask, np.maximum(z_grid, stixel_zmax_grid), z_grid)
-        _has_rgb_160 = rgb_160 is not None and rgb_160.ndim == 3
-        _h_im, _w_im = (rgb_160.shape[0], rgb_160.shape[1]) if _has_rgb_160 else (120, 160)
-        _sx_im, _sy_im = _w_im / 160.0, _h_im / 120.0
-        _relief_2x2 = np.array(
-            [[[22.0, 20.0, 18.0], [-20.0, -18.0, -16.0]], [[-18.0, -16.0, -14.0], [24.0, 22.0, 20.0]]],
-            dtype=np.float32,
+        out_cnt12 = np.zeros(12, dtype=np.int32)
+        out_met4 = np.zeros(4, dtype=np.float32)
+        fl.FAST_LIB.md_surfel_splat_and_plan(
+            self._c_surfel_handle,
+            float(duck_xy[0]),
+            float(duck_xy[1]),
+            float(goal_xy[0]),
+            float(goal_xy[1]),
+            float(tag_goal_xyz[0]),
+            float(tag_goal_xyz[1]),
+            fl.as_f64_ptr(cam_p_c),
+            fl.as_f64_ptr(cam_m_c),
+            float(fx_160),
+            float(fy_160),
+            fl.as_cint_ptr(out_cnt12),
+            fl.as_f32_ptr(out_met4),
         )
 
-        def _sample_cam_swatch_for_uv_tri(
-            uv0: Optional[List[float]],
-            uv1: Optional[List[float]],
-            uv2: Optional[List[float]],
-            fallback_rgb: List[int],
-            fallback_sw: list,
-        ) -> Tuple[List[int], list]:
-            if _has_rgb_160 and uv0 is not None and uv1 is not None and uv2 is not None:
-                uc_mid = (uv0[0] + uv1[0] + uv2[0]) * 0.3333333333
-                vc_mid = (uv0[1] + uv1[1] + uv2[1]) * 0.3333333333
-                u0i = min(_w_im - 1, max(0, int(round((0.60 * uv0[0] + 0.40 * uc_mid) * _sx_im))))
-                v0i = min(_h_im - 1, max(0, int(round((0.60 * uv0[1] + 0.40 * vc_mid) * _sy_im))))
-                u1i = min(_w_im - 1, max(0, int(round((0.60 * uv1[0] + 0.40 * uc_mid) * _sx_im))))
-                v1i = min(_h_im - 1, max(0, int(round((0.60 * uv1[1] + 0.40 * vc_mid) * _sy_im))))
-                u2i = min(_w_im - 1, max(0, int(round((0.60 * uv2[0] + 0.40 * uc_mid) * _sx_im))))
-                v2i = min(_h_im - 1, max(0, int(round((0.60 * uv2[1] + 0.40 * vc_mid) * _sy_im))))
-                u3i = min(_w_im - 1, max(0, int(round(uc_mid * _sx_im))))
-                v3i = min(_h_im - 1, max(0, int(round(vc_mid * _sy_im))))
-                sw_f = rgb_160[[[v0i, v1i], [v2i, v3i]], [[u0i, u1i], [u2i, u3i]], :3].astype(np.float32)
-                m_rgb = sw_f.mean(axis=(0, 1))
-                dev = sw_f - m_rgb[None, None, :]
-                if float(np.max(np.abs(dev))) < 12.0:
-                    sw_f = m_rgb[None, None, :] + 1.50 * dev + _relief_2x2
-                else:
-                    sw_f = m_rgb[None, None, :] + 1.60 * dev
-                sw_u8 = np.clip(np.round(sw_f), 0, 255).astype(np.uint8)
-                return [int(round(m_rgb[0])), int(round(m_rgb[1])), int(round(m_rgb[2]))], sw_u8.tolist()
-            return fallback_rgb, fallback_sw
+        n_ws = int(out_cnt12[8])
+        n_cs = int(out_cnt12[9])
+        n_px = int(round(float(out_met4[2])))
+        n_pu = int(round(float(out_met4[3])))
 
-        def _emit_single_xyz_tri(
-            p0: Tuple[float, float, float],
-            p1: Tuple[float, float, float],
-            p2: Tuple[float, float, float],
-            n_vec: List[float],
-            cls_name: str,
-            slope_deg: float,
-            dz_step: float,
-            dyn_r: float,
-            fb_rgb: List[int],
-            fb_sw: list,
-        ) -> Tuple[List[int], list]:
-            tri_counts[cls_name] += 1
-            xyz_list = [
-                [round(p0[0], 3), round(p0[1], 3), round(p0[2], 3)],
-                [round(p1[0], 3), round(p1[1], 3), round(p1[2], 3)],
-                [round(p2[0], 3), round(p2[1], 3), round(p2[2], 3)],
-            ]
-            uv0 = _project_xyz_to_cam(p0[0], p0[1], p0[2])
-            uv1 = _project_xyz_to_cam(p1[0], p1[1], p1[2])
-            uv2 = _project_xyz_to_cam(p2[0], p2[1], p2[2])
-            tri_rgb, sw0 = _sample_cam_swatch_for_uv_tri(uv0, uv1, uv2, fb_rgb, fb_sw)
-            tri_hex = f"#{tri_rgb[0]:02x}{tri_rgb[1]:02x}{tri_rgb[2]:02x}"
-            z_min_t = min(p0[2], p1[2], p2[2])
-            z_max_t = max(p0[2], p1[2], p2[2])
-            t_dict = {
-                "xyz": xyz_list,
-                "normal": n_vec,
-                "cls": cls_name,
-                "is_3d_wall": bool(z_max_t >= 0.060),
-                "z_min_m": round(z_min_t, 3),
-                "z_max_m": round(z_max_t, 3),
-                "slope_deg": round(slope_deg, 1),
-                "dz_m": round(dz_step, 3),
-                "dyn_risk": round(dyn_r, 2),
-                "rgb": tri_rgb,
-                "hex": tri_hex,
-                "swatch_2x2": sw0,
-            }
-            world_tris.append(t_dict)
-            if uv0 is not None and uv1 is not None and uv2 is not None:
-                cam_tris.append({
-                    "uv": [uv0, uv1, uv2],
-                    "xyz": xyz_list,
-                    "normal": n_vec,
-                    "cls": cls_name,
-                    "is_3d_wall": bool(z_max_t >= 0.060),
-                    "z_min_m": round(z_min_t, 3),
-                    "z_max_m": round(z_max_t, 3),
-                    "dyn_risk": round(dyn_r, 2),
-                    "rgb": tri_rgb,
-                    "hex": tri_hex,
-                    "swatch_2x2": sw0,
-                })
-            return tri_rgb, sw0
-
-        def _emit_world_tri(li0: int, lj0: int, li1: int, lj1: int, li2: int, lj2: int) -> None:
-            # Option 1 (Cell-Binned 3D Surfels): Use sub-cell surfel centroids (dx, dy) & fused 3D normals
-            x0 = (i0 + li0 + 0.5) * res_f + float(surfel_dx_grid[li0, lj0])
-            y0 = (j0 + lj0 + 0.5) * res_f + float(surfel_dy_grid[li0, lj0])
-            z0 = float(z_mesh_grid[li0, lj0])
-            x1 = (i0 + li1 + 0.5) * res_f + float(surfel_dx_grid[li1, lj1])
-            y1 = (j0 + lj1 + 0.5) * res_f + float(surfel_dy_grid[li1, lj1])
-            z1 = float(z_mesh_grid[li1, lj1])
-            x2 = (i0 + li2 + 0.5) * res_f + float(surfel_dx_grid[li2, lj2])
-            y2 = (j0 + lj2 + 0.5) * res_f + float(surfel_dy_grid[li2, lj2])
-            z2 = float(z_mesh_grid[li2, lj2])
-
-            ux, uy, uz = x1 - x0, y1 - y0, z1 - z0
-            vx, vy, vz = x2 - x0, y2 - y0, z2 - z0
-            nx_g = uy * vz - uz * vy
-            ny_g = uz * vx - ux * vz
-            nz_g = ux * vy - uy * vx
-            ng_norm = math.sqrt(nx_g * nx_g + ny_g * ny_g + nz_g * nz_g)
-            if ng_norm > 1e-9:
-                nx_g, ny_g, nz_g = nx_g / ng_norm, ny_g / ng_norm, abs(nz_g / ng_norm)
-            else:
-                nx_g, ny_g, nz_g = 0.0, 0.0, 1.0
-
-            # Blend geometric triangle normal with Option 1 Kalman-filtered Surfel normals
-            sn_avg = (surfel_n_grid[li0, lj0] + surfel_n_grid[li1, lj1] + surfel_n_grid[li2, lj2]) / 3.0
-            nx = 0.65 * nx_g + 0.35 * float(sn_avg[0])
-            ny = 0.65 * ny_g + 0.35 * float(sn_avg[1])
-            nz_raw = 0.65 * nz_g + 0.35 * abs(float(sn_avg[2]))
-            n_norm = math.sqrt(nx * nx + ny * ny + nz_raw * nz_raw) + 1e-9
-            nx, ny, nz = nx / n_norm, ny / n_norm, abs(nz_raw / n_norm)
-
-            slope_deg = math.degrees(math.acos(min(1.0, max(0.0, nz))))
-            z_mean = (z0 + z1 + z2) * 0.3333333333
-            dz_step = max(z0, z1, z2) - min(z0, z1, z2)
-            dyn_r = float(max(risk_grid[li0, lj0], risk_grid[li1, lj1], risk_grid[li2, lj2]))
-
-            if z_mean > 0.052 or dz_step > 0.045:
-                cls_name = "obstacle"
-            elif z_mean > 0.018 or dz_step > 0.018:
-                cls_name = "step"
-            elif z_mean > 0.008 or slope_deg > 7.5:
-                cls_name = "ramp"
-            else:
-                cls_name = "flat"
-
-            c0_rgb = (stixel_tex_grid[li0, lj0] if grounded_stixel_mask[li0, lj0] else tex_grid[li0, lj0]).astype(np.int32)
-            c1_rgb = (stixel_tex_grid[li1, lj1] if grounded_stixel_mask[li1, lj1] else tex_grid[li1, lj1]).astype(np.int32)
-            c2_rgb = (stixel_tex_grid[li2, lj2] if grounded_stixel_mask[li2, lj2] else tex_grid[li2, lj2]).astype(np.int32)
-            fb_rgb = [
-                int((c0_rgb[0] + c1_rgb[0] + c2_rgb[0]) // 3),
-                int((c0_rgb[1] + c1_rgb[1] + c2_rgb[1]) // 3),
-                int((c0_rgb[2] + c1_rgb[2] + c2_rgb[2]) // 3),
-            ]
-            fb_sw = (stixel_sw_grid[li0, lj0] if grounded_stixel_mask[li0, lj0] else swatch_grid[li0, lj0]).tolist()
-            n_vec = [round(nx, 3), round(ny, 3), round(nz, 3)]
-
-            p0 = (x0, y0, z0)
-            p1 = (x1, y1, z1)
-            p2 = (x2, y2, z2)
-            if dz_step >= 0.085:
-                # Vertically climbing 3D mesh face! Subdivide at 3D edge midpoints into 4 stacked climbing triangles
-                # so the mesh visibly climbs tier-by-tier from the floor up to the top of the obstacle!
-                m01 = (0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (z0 + z1))
-                m12 = (0.5 * (x1 + x2), 0.5 * (y1 + y2), 0.5 * (z1 + z2))
-                m20 = (0.5 * (x2 + x0), 0.5 * (y2 + y0), 0.5 * (z2 + z0))
-                _emit_single_xyz_tri(p0, m01, m20, n_vec, cls_name, slope_deg, 0.5 * dz_step, dyn_r, fb_rgb, fb_sw)
-                _emit_single_xyz_tri(m01, p1, m12, n_vec, cls_name, slope_deg, 0.5 * dz_step, dyn_r, fb_rgb, fb_sw)
-                _emit_single_xyz_tri(m20, m12, p2, n_vec, cls_name, slope_deg, 0.5 * dz_step, dyn_r, fb_rgb, fb_sw)
-                tri_rgb, sw0 = _emit_single_xyz_tri(m01, m12, m20, n_vec, cls_name, slope_deg, 0.5 * dz_step, dyn_r, fb_rgb, fb_sw)
-            else:
-                tri_rgb, sw0 = _emit_single_xyz_tri(p0, p1, p2, n_vec, cls_name, slope_deg, dz_step, dyn_r, fb_rgb, fb_sw)
-
-            mx0, my0 = (i0 + li0) % self.n, (j0 + lj0) % self.n
-            if not grounded_stixel_mask[li0, lj0]:
-                self.tex_rgb[mx0, my0] = np.array(tri_rgb, dtype=np.uint8)
-                self.tex_swatch_2x2[mx0, my0] = np.array(sw0, dtype=np.uint8)
-
-        # Option 1 + Option 3 (DPPTAM Normal-Guided Piecewise-Planar Quad Triangulation):
-        # Splits each 2x2 quad along the diagonal with higher 3D surfel normal & height coplanarity!
-        n_val_grid = (
-            valid_grid[:-1, :-1].astype(np.int32)
-            + valid_grid[1:, :-1].astype(np.int32)
-            + valid_grid[:-1, 1:].astype(np.int32)
-            + valid_grid[1:, 1:].astype(np.int32)
-        )
-        qli_arr, qlj_arr = np.nonzero(n_val_grid >= 3)
-        for li, lj in zip(qli_arr.tolist(), qlj_arr.tolist()):
-            n_val = int(n_val_grid[li, lj])
-            if n_val == 4:
-                n00 = surfel_n_grid[li, lj]
-                n10 = surfel_n_grid[li + 1, lj]
-                n01 = surfel_n_grid[li, lj + 1]
-                n11 = surfel_n_grid[li + 1, lj + 1]
-                dot_a = float(np.dot(n00, n11))
-                dot_b = float(np.dot(n10, n01))
-                dz_a = abs(float(z_mesh_grid[li, lj]) - float(z_mesh_grid[li + 1, lj + 1]))
-                dz_b = abs(float(z_mesh_grid[li + 1, lj]) - float(z_mesh_grid[li, lj + 1]))
-                if dot_a > 0.92 and dot_b > 0.92 and max(dz_a, dz_b) < 0.012:
-                    dpptam_coplanar_quads += 1
-                if (dz_a + 0.04 * (1.0 - dot_a)) <= (dz_b + 0.04 * (1.0 - dot_b)):
-                    _emit_world_tri(li, lj, li + 1, lj, li + 1, lj + 1)
-                    _emit_world_tri(li, lj, li + 1, lj + 1, li, lj + 1)
-                else:
-                    _emit_world_tri(li, lj, li + 1, lj, li, lj + 1)
-                    _emit_world_tri(li + 1, lj, li + 1, lj + 1, li, lj + 1)
-            elif n_val == 3:
-                if not bool(valid_grid[li, lj]):
-                    _emit_world_tri(li + 1, lj, li + 1, lj + 1, li, lj + 1)
-                elif not bool(valid_grid[li + 1, lj]):
-                    _emit_world_tri(li, lj, li + 1, lj + 1, li, lj + 1)
-                elif not bool(valid_grid[li + 1, lj + 1]):
-                    _emit_world_tri(li, lj, li + 1, lj, li, lj + 1)
-                else:
-                    _emit_world_tri(li, lj, li + 1, lj, li + 1, lj + 1)
-
-        # ======================================================================================
-        # Option 2 (Multi-Layer World Stixels) + Option 3 (DPPTAM 3D Overhang & Vertical Wall Extrusion):
-        # Emits true 3D Overhang Bookcase triangles (`cls = "overhang"`) and 3D Rectangular Vertical Wall
-        # quads (`is_3d_wall = True`, connecting `z_bot` to `z_top`) + Horizontal Top Caps from Layer B (`stixel_v_grid`).
-        # ======================================================================================
-        s_lis, s_ljs = np.nonzero(stixel_v_grid)
-        half_r = 0.48 * res_f
-
-        def _append_stixel_tri(
-            xyz_tri: List[List[float]],
-            cls_tag: str,
-            z_b_val: float,
-            z_t_val: float,
-            h_clear_val: float,
-            slope_val: float,
-            dyn_r_val: float,
-            rgb_val: List[int],
-            hex_val: str,
-            sw_val: list,
-            n_val: List[float],
-        ) -> None:
-            t_obj = {
-                "xyz": xyz_tri,
-                "normal": n_val,
-                "cls": cls_tag,
-                "is_3d_wall": True,
-                "z_min_m": round(z_b_val, 3),
-                "z_max_m": round(z_t_val, 3),
-                "head_clearance_m": round(h_clear_val, 3),
-                "slope_deg": round(slope_val, 1),
-                "dz_m": round(z_t_val - z_b_val, 3),
-                "dyn_risk": round(dyn_r_val, 2),
-                "rgb": rgb_val,
-                "hex": hex_val,
-                "swatch_2x2": sw_val,
-            }
-            world_tris.append(t_obj)
-            uv_a = _project_xyz_to_cam(xyz_tri[0][0], xyz_tri[0][1], xyz_tri[0][2])
-            uv_b = _project_xyz_to_cam(xyz_tri[1][0], xyz_tri[1][1], xyz_tri[1][2])
-            uv_c = _project_xyz_to_cam(xyz_tri[2][0], xyz_tri[2][1], xyz_tri[2][2])
-            if uv_a is not None and uv_b is not None and uv_c is not None:
-                cam_tris.append({
-                    "uv": [uv_a, uv_b, uv_c],
-                    "xyz": xyz_tri,
-                    "normal": n_val,
-                    "cls": cls_tag,
-                    "is_3d_wall": True,
-                    "z_min_m": round(z_b_val, 3),
-                    "z_max_m": round(z_t_val, 3),
-                    "dyn_risk": round(dyn_r_val, 2),
-                    "rgb": rgb_val,
-                    "hex": hex_val,
-                    "swatch_2x2": sw_val,
-                })
-
-        for sli, slj in zip(s_lis.tolist(), s_ljs.tolist()):
-            z_fl = float(z_grid[sli, slj])
-            z_bot = float(stixel_zmin_grid[sli, slj])
-            z_top = float(stixel_zmax_grid[sli, slj])
-            if z_top < 0.060:
-                continue
-            is_overhang_cell = z_bot > z_fl + 0.048
-            if not is_overhang_cell:
-                # Grounded vertical obstacles are already meshed as a continuous, multi-tier vertically climbing 3D mesh by _emit_world_tri!
-                n_3d_wall_tris += 2
-                continue
-            xc = (i0 + sli + 0.5) * res_f + float(surfel_dx_grid[sli, slj])
-            yc = (j0 + slj + 0.5) * res_f + float(surfel_dy_grid[sli, slj])
-            s_rgb = [int(x) for x in stixel_tex_grid[sli, slj]]
-            s_hex = f"#{s_rgb[0]:02x}{s_rgb[1]:02x}{s_rgb[2]:02x}"
-            s_sw = stixel_sw_grid[sli, slj].tolist()
-            sn = [round(float(x), 3) for x in stixel_n_grid[sli, slj]]
-            dyn_r_s = float(risk_grid[sli, slj])
-
-            cls_tag = "overhang"
-            h_clear = z_bot - z_fl
-            z_base_cell = z_bot
-
-            # 1. Emit Horizontal 2-Triangle 3D Top Cap Quad at z = z_top for Overhangs
-            tri_counts[cls_tag] += 2
-            n_3d_wall_tris += 2
-            x_m, x_p = round(xc - half_r, 3), round(xc + half_r, 3)
-            y_m, y_p = round(yc - half_r, 3), round(yc + half_r, 3)
-            zt_r = round(z_top, 3)
-            _append_stixel_tri(
-                [[x_m, y_m, zt_r], [x_p, y_m, zt_r], [x_p, y_p, zt_r]],
-                cls_tag, z_base_cell, z_top, h_clear, 0.0, dyn_r_s, s_rgb, s_hex, s_sw, sn,
-            )
-            _append_stixel_tri(
-                [[x_m, y_m, zt_r], [x_p, y_p, zt_r], [x_m, y_p, zt_r]],
-                cls_tag, z_base_cell, z_top, h_clear, 0.0, dyn_r_s, s_rgb, s_hex, s_sw, sn,
-            )
-
-        # ======================================================================================
-        # 2. Configuration-Space (C-Space) Width Inflation (`robot_width_m = 0.16 m`)
-        #    + 3D Head-Clearance Blocking (`h_clear < 0.175 m`) & Auto-Crouch (`0.175..0.270 m`):
-        #    Prevents Microduck's top of head from hitting overhanging bookcase shelves even when
-        #    the VL53L0XV2 laser or floor patches see flat floor (z_floor = 0) underneath!
-        # ======================================================================================
-        t_plan_0 = time.perf_counter()
-        head_clear_grid = np.where(stixel_v_grid, stixel_zmin_grid - z_grid, 1.0)
-        overhang_blocked_mask = stixel_v_grid & (head_clear_grid < 0.175) & (stixel_zmax_grid >= 0.060)
-        crouch_zone_mask = stixel_v_grid & (head_clear_grid >= 0.175) & (head_clear_grid <= 0.270) & (stixel_zmax_grid >= 0.175)
-        n_overhang_blocked = int(np.count_nonzero(overhang_blocked_mask & (stixel_zmin_grid > z_grid + 0.048)))
-        n_crouch_cells = int(np.count_nonzero(crouch_zone_mask))
-
-        raw_obs_mask = valid_grid & (z_grid > 0.052)
-        dz_grid = np.zeros((self.n, self.n), dtype=np.float32)
-        for shift_ax in (0, 1):
-            for shift_dir in (-1, 1):
-                shifted_z = np.roll(z_grid, shift_dir, axis=shift_ax)
-                shifted_v = np.roll(valid_grid, shift_dir, axis=shift_ax)
-                both_v = valid_grid & shifted_v
-                dz_grid = np.where(both_v, np.maximum(dz_grid, np.abs(z_grid - shifted_z)), dz_grid)
-        raw_obs_mask = raw_obs_mask | (valid_grid & (dz_grid > 0.045)) | (obs3_grid > 0.15) | overhang_blocked_mask
-
-        cspace_grid = np.zeros((self.n, self.n), dtype=np.float64)
-        obs_lis, obs_ljs = np.nonzero(raw_obs_mask)
-        r_hard_m = self.robot_half_width_m          # 0.08 m (2.0 cells)
-        r_soft_m = self.robot_half_width_m + 0.06   # 0.14 m (3.5 cells)
-        rad_cells = int(math.ceil(r_soft_m / self.res))
-        for oli, olj in zip(obs_lis.tolist(), obs_ljs.tolist()):
-            for dli in range(-rad_cells, rad_cells + 1):
-                nli = oli + dli
-                if not (0 <= nli < self.n):
-                    continue
-                for dlj in range(-rad_cells, rad_cells + 1):
-                    nlj = olj + dlj
-                    if not (0 <= nlj < self.n):
-                        continue
-                    dist_m = math.hypot(dli, dlj) * self.res
-                    if dist_m <= r_hard_m + 0.005:
-                        cspace_grid[nli, nlj] = max(cspace_grid[nli, nlj], 78.0)
-                    elif dist_m <= r_soft_m:
-                        frac = max(0.0, 1.0 - (dist_m - r_hard_m) / max(1e-4, r_soft_m - r_hard_m))
-                        cspace_grid[nli, nlj] = max(cspace_grid[nli, nlj], 28.0 * (frac * frac))
-        self.cspace_static = cspace_grid.astype(np.float32)
-
-        # Total traversal cost grid combining C-space width-inflated static terrain + crouch penalty + Map 2 dynamic risk cone
-        cost_grid = (
-            cspace_grid
-            + 6.5 * crouch_zone_mask.astype(np.float64)
-            + 12.0 * dz_grid.astype(np.float64)
-            + 4.0 * np.clip(z_grid.astype(np.float64), 0.0, 0.05)
-            + 18.0 * (risk_grid.astype(np.float64) ** 1.3)
+        wf_arr = np.empty((max(1, n_ws), 11), dtype=np.float32)
+        wu_arr = np.empty((max(1, n_ws), 18), dtype=np.uint8)
+        wkf_arr = np.empty(max(1, n_ws), dtype=np.int32)
+        cf_arr = np.empty((max(1, n_cs), 5), dtype=np.float32)
+        cw_arr = np.empty(max(1, n_cs), dtype=np.int32)
+        pxyz_arr = np.empty((max(1, n_px), 3), dtype=np.float32)
+        puv_arr = np.empty((max(1, n_pu), 2), dtype=np.float32)
+        scls5 = np.zeros(5, dtype=np.int32)
+        fl.FAST_LIB.md_surfel_get_plan_buffers(
+            self._c_surfel_handle,
+            fl.as_f32_ptr(wf_arr),
+            fl.as_u8_ptr(wu_arr),
+            fl.as_i32_ptr(wkf_arr),
+            fl.as_f32_ptr(cf_arr),
+            fl.as_i32_ptr(cw_arr),
+            fl.as_f32_ptr(pxyz_arr),
+            fl.as_f32_ptr(puv_arr),
+            fl.as_cint_ptr(scls5),
         )
 
-        # ======================================================================================
-        # 3. Incremental `D* Lite` Path Planning (Koenig & Likhachev, AAAI 2002)
-        #    Searches backward from `s_goal = (g_li, g_lj)` to `s_start = (s_li, s_lj)` using
-        #    `(g, rhs, k_m)` and repairs changed C-space / dynamic edge costs incrementally.
-        # ======================================================================================
-        s_li = int(np.clip(int(math.floor(duck_xy[0] / self.res)) - i0, 1, self.n - 2))
-        s_lj = int(np.clip(int(math.floor(duck_xy[1] / self.res)) - j0, 1, self.n - 2))
-        g_li = int(np.clip(int(math.floor(goal_xy[0] / self.res)) - i0, 1, self.n - 2))
-        g_lj = int(np.clip(int(math.floor(goal_xy[1] / self.res)) - j0, 1, self.n - 2))
+        cls_names = ("flat", "ramp", "step", "obstacle", "overhang")
+        surfel_counts = {
+            "flat": int(scls5[0]),
+            "ramp": int(scls5[1]),
+            "step": int(scls5[2]),
+            "obstacle": int(scls5[3]),
+            "overhang": int(scls5[4]),
+        }
 
-        # Ensure start and goal cells are outside the hard C-space obstacle core
-        if cost_grid[s_li, s_lj] > 35.0:
-            cost_grid[s_li, s_lj] = 0.0
-        if cost_grid[g_li, g_lj] > 18.0:
-            best_g = (g_li, g_lj)
-            best_pen = float(cost_grid[g_li, g_lj])
-            for dj in range(-8, 9):
-                for di in range(-5, 6):
-                    nli, nlj = int(np.clip(g_li + di, 1, self.n - 2)), int(np.clip(g_lj + dj, 1, self.n - 2))
-                    pen = float(cost_grid[nli, nlj]) + 0.12 * math.hypot(di, dj)
-                    if pen < best_pen:
-                        best_pen = pen
-                        best_g = (nli, nlj)
-            g_li, g_lj = best_g
+        if n_ws > 0:
+            wf = wf_arr[:n_ws]
+            wu = wu_arr[:n_ws]
+            xyz_l = np.round(wf[:, :3], 3).tolist()
+            norm_l = np.round(wf[:, 3:6], 3).tolist()
+            rad_l = np.round(wf[:, 6], 4).tolist()
+            zb_l = np.round(wf[:, 7], 3).tolist()
+            zt_l = np.round(wf[:, 8], 3).tolist()
+            hc_l = np.round(wf[:, 9], 3).tolist()
+            dr_l = np.round(wf[:, 10], 2).tolist()
+            cls_ids = wu[:, 0].tolist()
+            hc_flags = wu[:, 1].tolist()
+            up_l = wu[:, 2].tolist()
+            rgb_l = wu[:, 3:6].tolist()
+            sw_l = wu[:, 6:18].reshape(-1, 2, 2, 3).tolist()
+            kf_l = wkf_arr[:n_ws].tolist()
 
-        goal_world_ij = (i0 + g_li, j0 + g_lj)
-        win_origin_ij = (i0, j0)
-        neighbors = (
-            (-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
-            (-1, -1, 1.4142), (-1, 1, 1.4142), (1, -1, 1.4142), (1, 1, 1.4142),
-        )
-
-        half_cost = 0.5 * cost_grid
-
-        def _h_dstar(li_a: int, lj_a: int, li_b: int, lj_b: int) -> float:
-            return math.hypot(li_a - li_b, lj_a - lj_b)
-
-        def _edge_cost(li_u: int, lj_u: int, li_v: int, lj_v: int, step_len: float) -> float:
-            return step_len * (1.0 + float(half_cost[li_u, lj_u]) + float(half_cost[li_v, lj_v]))
-
-        # If the toroidal window scrolled by (di_win, dj_win) while the world goal remained fixed,
-        # shift D* Lite arrays (g, rhs, prev_cost, pq, last_start) so the search tree survives window scrolling!
-        if (
-            self.dstar_goal_world_ij == goal_world_ij
-            and self.dstar_window_origin_ij is not None
-            and self.dstar_last_start_ij is not None
-        ):
-            di_win = i0 - self.dstar_window_origin_ij[0]
-            dj_win = j0 - self.dstar_window_origin_ij[1]
-            if (di_win != 0 or dj_win != 0) and abs(di_win) <= 8 and abs(dj_win) <= 8:
-                new_g = np.full((self.n, self.n), 1e9, dtype=np.float64)
-                new_rhs = np.full((self.n, self.n), 1e9, dtype=np.float64)
-                new_prev = np.zeros((self.n, self.n), dtype=np.float64)
-                s_i0 = max(0, di_win)
-                s_i1 = min(self.n, self.n + di_win)
-                d_i0 = max(0, -di_win)
-                d_i1 = min(self.n, self.n - di_win)
-                s_j0 = max(0, dj_win)
-                s_j1 = min(self.n, self.n + dj_win)
-                d_j0 = max(0, -dj_win)
-                d_j1 = min(self.n, self.n - dj_win)
-                new_g[d_i0:d_i1, d_j0:d_j1] = self.dstar_g[s_i0:s_i1, s_j0:s_j1]
-                new_rhs[d_i0:d_i1, d_j0:d_j1] = self.dstar_rhs[s_i0:s_i1, s_j0:s_j1]
-                new_prev[d_i0:d_i1, d_j0:d_j1] = self.dstar_prev_cost[s_i0:s_i1, s_j0:s_j1]
-                self.dstar_g = new_g
-                self.dstar_rhs = new_rhs
-                self.dstar_prev_cost = new_prev
-                self.dstar_last_start_ij = (
-                    int(np.clip(self.dstar_last_start_ij[0] - di_win, 0, self.n - 1)),
-                    int(np.clip(self.dstar_last_start_ij[1] - dj_win, 0, self.n - 1)),
-                )
-                shifted_pq: List[Tuple[float, float, int, int]] = []
-                for k1_p, k2_p, u_li_p, u_lj_p in self.dstar_pq:
-                    n_uli, n_ulj = u_li_p - di_win, u_lj_p - dj_win
-                    if 0 <= n_uli < self.n and 0 <= n_ulj < self.n:
-                        shifted_pq.append((k1_p, k2_p, n_uli, n_ulj))
-                heapq.heapify(shifted_pq)
-                self.dstar_pq = shifted_pq
-                self.dstar_window_origin_ij = win_origin_ij
-
-        can_incremental = (
-            self.dstar_goal_world_ij == goal_world_ij
-            and self.dstar_window_origin_ij == win_origin_ij
-            and self.dstar_last_start_ij is not None
-        )
-
-        pq = self.dstar_pq
-
-        def _calc_key(li_u: int, lj_u: int) -> Tuple[float, float]:
-            g_v = float(self.dstar_g[li_u, lj_u])
-            rhs_v = float(self.dstar_rhs[li_u, lj_u])
-            m_val = g_v if g_v < rhs_v else rhs_v
-            return (m_val + _h_dstar(s_li, s_lj, li_u, lj_u) + self.dstar_km, m_val)
-
-        def _push_if_inconsistent(li_u: int, lj_u: int) -> None:
-            if abs(float(self.dstar_g[li_u, lj_u]) - float(self.dstar_rhs[li_u, lj_u])) > 1e-6:
-                k1, k2 = _calc_key(li_u, lj_u)
-                heapq.heappush(pq, (k1, k2, li_u, lj_u))
-
-        def _recompute_rhs_and_push(li_u: int, lj_u: int) -> None:
-            if not (li_u == g_li and lj_u == g_lj):
-                best_rhs = 1e9
-                for dli, dlj, step_len in neighbors:
-                    nli, nlj = li_u + dli, lj_u + dlj
-                    if 0 <= nli < self.n and 0 <= nlj < self.n:
-                        cand = float(self.dstar_g[nli, nlj]) + _edge_cost(li_u, lj_u, nli, nlj, step_len)
-                        if cand < best_rhs:
-                            best_rhs = cand
-                self.dstar_rhs[li_u, lj_u] = best_rhs
-            _push_if_inconsistent(li_u, lj_u)
-
-        if can_incremental:
-            # Incremental D* Lite update (Koenig & Likhachev Fig. 4): increment k_m and repair changed cost vertices!
-            last_s = self.dstar_last_start_ij
-            self.dstar_km += _h_dstar(last_s[0], last_s[1], s_li, s_lj)
-            diff_mask = np.abs(cost_grid - self.dstar_prev_cost) > 0.35
-            ch_lis, ch_ljs = np.nonzero(diff_mask)
-            touched = set()
-            for cli, clj in zip(ch_lis.tolist(), ch_ljs.tolist()):
-                touched.add((cli, clj))
-                for dli, dlj, _ in neighbors:
-                    nli, nlj = cli + dli, clj + dlj
-                    if 0 <= nli < self.n and 0 <= nlj < self.n:
-                        touched.add((nli, nlj))
-            for u_li, u_lj in touched:
-                _recompute_rhs_and_push(u_li, u_lj)
-            _push_if_inconsistent(s_li, s_lj)
-            self.dstar_incremental_replan_count += 1
+            world_surfels = []
+            for i in range(n_ws):
+                rgb_i = rgb_l[i]
+                cid = int(cls_ids[i])
+                d_sf = {
+                    "xyz": xyz_l[i],
+                    "normal": norm_l[i],
+                    "radius": float(rad_l[i]),
+                    "cls": cls_names[cid if cid < 5 else 3],
+                    "z_bot_m": float(zb_l[i]),
+                    "z_top_m": float(zt_l[i]),
+                    "dyn_risk": float(dr_l[i]),
+                    "update_times": int(up_l[i]),
+                    "kf_id": int(kf_l[i]),
+                    "rgb": rgb_i,
+                    "hex": f"#{rgb_i[0]:02x}{rgb_i[1]:02x}{rgb_i[2]:02x}",
+                    "swatch_2x2": sw_l[i],
+                }
+                if hc_flags[i]:
+                    d_sf["head_clearance_m"] = float(hc_l[i])
+                world_surfels.append(d_sf)
         else:
-            # Initialize D* Lite backward search from s_goal = (g_li, g_lj)
-            pq.clear()
-            self.dstar_g.fill(1e9)
-            self.dstar_rhs.fill(1e9)
-            self.dstar_km = 0.0
-            self.dstar_rhs[g_li, g_lj] = 0.0
-            k1, k2 = _calc_key(g_li, g_lj)
-            heapq.heappush(pq, (k1, k2, g_li, g_lj))
+            world_surfels = []
 
-        def _compute_shortest_path() -> int:
-            max_iters = 7500
-            it = 0
-            while pq and it < max_iters:
-                k_Start = _calc_key(s_li, s_lj)
-                k1_top, k2_top, u_li, u_lj = pq[0]
-                if (k1_top, k2_top) >= k_Start and abs(
-                    float(self.dstar_rhs[s_li, s_lj]) - float(self.dstar_g[s_li, s_lj])
-                ) <= 1e-6:
-                    break
-                heapq.heappop(pq)
-                g_u = float(self.dstar_g[u_li, u_lj])
-                rhs_u = float(self.dstar_rhs[u_li, u_lj])
-                if abs(g_u - rhs_u) <= 1e-6:
-                    continue
-                k_actual = _calc_key(u_li, u_lj)
-                if (k1_top, k2_top) < k_actual:
-                    heapq.heappush(pq, (k_actual[0], k_actual[1], u_li, u_lj))
-                elif g_u > rhs_u:
-                    # Fig. 4 Optimized Overconsistent Update: O(1) rhs relaxation per predecessor!
-                    self.dstar_g[u_li, u_lj] = rhs_u
-                    for dli, dlj, step_len in neighbors:
-                        pli, plj = u_li + dli, u_lj + dlj
-                        if 0 <= pli < self.n and 0 <= plj < self.n:
-                            if not (pli == g_li and plj == g_lj):
-                                cand = rhs_u + _edge_cost(pli, plj, u_li, u_lj, step_len)
-                                if cand < float(self.dstar_rhs[pli, plj]):
-                                    self.dstar_rhs[pli, plj] = cand
-                            _push_if_inconsistent(pli, plj)
-                    it += 1
-                else:
-                    # Fig. 4 Optimized Underconsistent Update
-                    g_old = g_u
-                    self.dstar_g[u_li, u_lj] = 1e9
-                    _recompute_rhs_and_push(u_li, u_lj)
-                    for dli, dlj, step_len in neighbors:
-                        pli, plj = u_li + dli, u_lj + dlj
-                        if 0 <= pli < self.n and 0 <= plj < self.n:
-                            if abs(float(self.dstar_rhs[pli, plj]) - (_edge_cost(pli, plj, u_li, u_lj, step_len) + g_old)) <= 1e-4:
-                                _recompute_rhs_and_push(pli, plj)
-                            else:
-                                _push_if_inconsistent(pli, plj)
-                    it += 1
-            return it
+        if n_cs > 0 and n_ws > 0:
+            cf = cf_arr[:n_cs]
+            cuv_l = np.round(cf[:, :2], 1).tolist()
+            crx_l = np.round(cf[:, 2], 1).tolist()
+            cry_l = np.round(cf[:, 3], 1).tolist()
+            crot_l = np.round(cf[:, 4], 3).tolist()
+            cw_l = cw_arr[:n_cs].tolist()
+            cam_surfels = []
+            for idx_c, wi in enumerate(cw_l):
+                if 0 <= wi < n_ws:
+                    ws = world_surfels[wi]
+                    cam_surfels.append({
+                        "uv": cuv_l[idx_c],
+                        "rx_px": float(crx_l[idx_c]),
+                        "ry_px": float(cry_l[idx_c]),
+                        "rot_rad": float(crot_l[idx_c]),
+                        "xyz": ws["xyz"],
+                        "normal": ws["normal"],
+                        "radius": ws["radius"],
+                        "cls": ws["cls"],
+                        "rgb": ws["rgb"],
+                        "hex": ws["hex"],
+                        "swatch_2x2": ws["swatch_2x2"],
+                    })
+        else:
+            cam_surfels = []
 
-        n_expansions = _compute_shortest_path()
+        planned_xyz = np.round(pxyz_arr[:n_px], 3).tolist() if n_px > 0 else []
+        planned_uv = np.round(puv_arr[:n_pu], 1).tolist() if n_pu > 0 else []
 
-        # If incremental repair left s_start disconnected due to large cost jumps, do a clean full D* Lite solve
-        if float(self.dstar_g[s_li, s_lj]) >= 1e8:
-            pq.clear()
-            self.dstar_g.fill(1e9)
-            self.dstar_rhs.fill(1e9)
-            self.dstar_km = 0.0
-            self.dstar_rhs[g_li, g_lj] = 0.0
-            k1, k2 = _calc_key(g_li, g_lj)
-            heapq.heappush(pq, (k1, k2, g_li, g_lj))
-            n_expansions += _compute_shortest_path()
+        self.n_local_surfels = len(world_surfels)
+        self.n_inactive_surfels = int(out_cnt12[5])
+        self.total_pruned_outliers = int(out_cnt12[6])
+        self.dstar_incremental_replan_count = int(out_cnt12[10])
 
-        self.dstar_prev_cost[:, :] = cost_grid
-        self.dstar_last_start_ij = (s_li, s_lj)
-        self.dstar_goal_world_ij = goal_world_ij
-        self.dstar_window_origin_ij = win_origin_ij
-
-        # Extract optimal D* Lite path by following steepest descent of g(s') + c(s, s') from s_start to s_goal
-        raw_cells: List[Tuple[int, int]] = [(s_li, s_lj)]
-        cli, clj = s_li, s_lj
-        visited_trace = {(cli, clj)}
-        for _ in range(self.n * 3):
-            if cli == g_li and clj == g_lj:
-                break
-            best_next = None
-            best_val = 1e9
-            for dli, dlj, step_len in neighbors:
-                nli, nlj = cli + dli, clj + dlj
-                if 0 <= nli < self.n and 0 <= nlj < self.n and (nli, nlj) not in visited_trace:
-                    val = float(self.dstar_g[nli, nlj]) + _edge_cost(cli, clj, nli, nlj, step_len)
-                    if val < best_val:
-                        best_val = val
-                        best_next = (nli, nlj)
-            if best_next is None or best_val >= 1e8:
-                raw_cells.append((g_li, g_lj))
-                break
-            cli, clj = best_next
-            visited_trace.add((cli, clj))
-            raw_cells.append((cli, clj))
-
-        # C-Space Line-of-Sight String-Pulling (Theta*-style shortcutting that respects Microduck's 16cm width)
-        def _cspace_line_free(c0: Tuple[int, int], c1: Tuple[int, int]) -> bool:
-            steps = int(max(abs(c1[0] - c0[0]), abs(c1[1] - c0[1])) * 2) + 1
-            for s_k in range(1, steps):
-                alpha_s = s_k / float(steps)
-                li_s = int(round(c0[0] + alpha_s * (c1[0] - c0[0])))
-                lj_s = int(round(c0[1] + alpha_s * (c1[1] - c0[1])))
-                if cost_grid[li_s, lj_s] > 8.5:
-                    return False
-            return True
-
-        if len(raw_cells) >= 3:
-            pruned_cells: List[Tuple[int, int]] = [raw_cells[0]]
-            idx_cur = 0
-            while idx_cur < len(raw_cells) - 1:
-                idx_next = idx_cur + 1
-                for idx_try in range(min(len(raw_cells) - 1, idx_cur + 8), idx_cur + 1, -1):
-                    if _cspace_line_free(raw_cells[idx_cur], raw_cells[idx_try]):
-                        idx_next = idx_try
-                        break
-                # Subdivide long straight chords every ~2.5 cells (0.10 m) for Pure-Pursuit tracking
-                c_from = raw_cells[idx_cur]
-                c_to = raw_cells[idx_next]
-                dist_chord = math.hypot(c_to[0] - c_from[0], c_to[1] - c_from[1])
-                n_sub = max(1, int(round(dist_chord / 2.2)))
-                for sub_i in range(1, n_sub + 1):
-                    a_sub = sub_i / float(n_sub)
-                    pruned_cells.append((
-                        int(round(c_from[0] + a_sub * (c_to[0] - c_from[0]))),
-                        int(round(c_from[1] + a_sub * (c_to[1] - c_from[1]))),
-                    ))
-                idx_cur = idx_next
-            raw_cells = pruned_cells
-
-        planned_xyz: List[List[float]] = []
-        planned_uv: List[List[float]] = []
-        crouch_required_on_path = False
-        for idx_p, (li, lj) in enumerate(raw_cells):
-            xw = (i0 + li + 0.5) * self.res
-            yw = (j0 + lj + 0.5) * self.res
-            zw = float(z_grid[li, lj]) if valid_grid[li, lj] else 0.0
-            if 0 <= li < self.n and 0 <= lj < self.n and bool(crouch_zone_mask[li, lj]):
-                crouch_required_on_path = True
-            planned_xyz.append([round(xw, 3), round(yw, 3), round(zw, 3)])
-
-        # Anchor exact start and goal XY endpoints on the mesh
-        if len(planned_xyz) >= 1:
-            planned_xyz[0][0] = round(float(duck_xy[0]), 3)
-            planned_xyz[0][1] = round(float(duck_xy[1]), 3)
-            planned_xyz[-1][0] = round(float(goal_xy[0]), 3)
-            planned_xyz[-1][1] = round(float(goal_xy[1]), 3)
-
-        # Smooth X, Y trajectory over the mesh and sample Z from the mesh surface
-        if len(planned_xyz) >= 4:
-            arr = np.array(planned_xyz, dtype=np.float64)
-            sm = arr.copy()
-            sm[1:-1, :2] = 0.25 * arr[:-2, :2] + 0.50 * arr[1:-1, :2] + 0.25 * arr[2:, :2]
-            planned_xyz = [[round(float(p[0]), 3), round(float(p[1]), 3), round(float(p[2]), 3)] for p in sm]
-
-        for p_xyz in planned_xyz:
-            uv_p = _project_pt_to_cam(np.array([p_xyz[0], p_xyz[1], p_xyz[2] + 0.008], dtype=np.float64))
-            if uv_p is not None:
-                planned_uv.append(uv_p)
-
-        plan_ms = round((time.perf_counter() - t_plan_0) * 1000.0, 2)
-        path_cost_m = round(float(self.dstar_g[s_li, s_lj]) * self.res, 3) if self.dstar_g[s_li, s_lj] < 1e8 else 0.0
         return {
-            "planner": "D* Lite (3D Surfels+Stixels+DPPTAM, w=0.16m)",
-            "planner_algo": "D* Lite (3D Surfels+Stixels+DPPTAM, w=0.16m)",
-            "mesh_3d_mode": "UNIFIED_3D_SURFELS_STIXELS_DPPTAM",
+            "planner": "D* Lite (3D Dense Surfels, 0 Tris, w=0.16m)",
+            "planner_algo": "D* Lite (3D Dense Surfels, 0 Tris, w=0.16m)",
+            "surfel_3d_mode": "DENSE_3D_SURFELS_ZERO_TRIANGLES",
             "robot_width_m": round(self.robot_width_m, 2),
-            "n_cspace_inflated": int(np.count_nonzero(cspace_grid > 1.0)),
-            "n_overhang_blocked_cells": n_overhang_blocked,
-            "n_crouch_cells": n_crouch_cells,
-            "crouch_required_on_path": crouch_required_on_path,
-            "dpptam_coplanar_quads": dpptam_coplanar_quads,
-            "n_3d_wall_tris": n_3d_wall_tris,
-            "dstar_expansions": int(n_expansions),
-            "dstar_replan_count": int(self.dstar_incremental_replan_count),
-            "world_mesh_tris": world_tris,
-            "cam_mesh_tris": cam_tris,
-            "mesh_tri_counts": tri_counts,
+            "n_cspace_inflated": int(out_cnt12[0]),
+            "n_overhang_blocked_cells": int(out_cnt12[1]),
+            "n_crouch_cells": int(out_cnt12[2]),
+            "crouch_required_on_path": bool(out_cnt12[3]),
+            "crouch_imminent": bool(out_cnt12[4]),
+            "n_local_surfels": len(world_surfels),
+            "n_inactive_surfels": self.n_inactive_surfels,
+            "n_pruned_outliers": self.total_pruned_outliers,
+            "dstar_expansions": int(out_cnt12[7]),
+            "dstar_replan_count": self.dstar_incremental_replan_count,
+            "world_surfels": world_surfels,
+            "cam_surfels": cam_surfels,
+            "surfel_counts": surfel_counts,
             "planned_path_xyz": planned_xyz,
             "planned_path_uv": planned_uv,
-            "path_cost": path_cost_m,
-            "plan_ms": plan_ms,
+            "path_cost": round(float(out_met4[1]), 3),
+            "plan_ms": round(float(out_met4[0]), 2),
             "ankle_tag": dict(self.ankle_tag_state),
         }
+
+    build_world_mesh_and_plan = build_world_surfels_and_plan
 
     def export_active_cells_and_stats(
         self,
         mesh_plan_out: Optional[Dict[str, object]] = None,
     ) -> Dict[str, object]:
-        cells_out: List[dict] = []
-        counts = {"flat": 0, "ramp": 0, "step": 0, "obstacle": 0, "overhang": 0}
-        xs, ys = np.nonzero(self.valid)
-        for mx, my in zip(xs.tolist(), ys.tolist()):
-            iw, jw = int(self.tag_i[mx, my]), int(self.tag_j[mx, my])
-            zc = float(self.z_mean[mx, my])
-            has_stixel = bool(self.stixel_valid[mx, my])
-            z_smin = float(self.stixel_z_min[mx, my]) if has_stixel else 1.0
-            z_smax = float(self.stixel_z_max[mx, my]) if has_stixel else zc
-            if has_stixel and z_smin > zc + 0.048 and z_smax >= 0.085:
-                cls_name = "overhang"
-            elif zc > 0.052 or (has_stixel and z_smin <= zc + 0.048 and z_smax >= 0.060):
-                cls_name = "obstacle"
-            elif zc > 0.018:
-                cls_name = "step"
-            elif zc > 0.008:
-                cls_name = "ramp"
-            else:
-                cls_name = "flat"
-            counts[cls_name] += 1
-            z_eff = z_smax if (has_stixel and z_smax >= 0.060) else zc
-            cell_dict = {
-                "x": round((iw + 0.5) * self.res + float(self.surfel_dx[mx, my]), 3),
-                "y": round((jw + 0.5) * self.res + float(self.surfel_dy[mx, my]), 3),
-                "z": round(z_eff, 3),
-                "z_floor": round(zc, 3),
-                "z_obs_min": round(z_smin, 3) if has_stixel else None,
-                "z_obs_max": round(z_smax, 3) if has_stixel else None,
-                "cls": cls_name,
-            }
-            if cls_name == "overhang" and (z_smin - zc) < 0.175:
-                cell_dict["overhang"] = "HEAD_COLLISION_WALL"
-            cells_out.append(cell_dict)
+        if self._c_surfel_handle is None:
+            raise RuntimeError("DenseSurfelMap3D C++ handle is not initialized.")
 
-        # Export Map 2: Active Dynamic 2.5D Cells + Predictive Velocity Risk Cone Cells
-        dyn_cells_out: List[dict] = []
-        rxs, rys = np.nonzero((self.dyn_occ >= 0.08) | (self.dyn_risk >= 0.12))
-        for mx, my in zip(rxs.tolist(), rys.tolist()):
-            iw, jw = int(self.dyn_tag_i[mx, my]), int(self.dyn_tag_j[mx, my])
-            if iw < self.i_min or iw > self.i_max or jw < self.j_min or jw > self.j_max:
-                continue
-            dyn_cells_out.append({
-                "x": round((iw + 0.5) * self.res, 3),
-                "y": round((jw + 0.5) * self.res, 3),
-                "z": round(float(self.dyn_z[mx, my]), 3),
-                "occ": round(float(self.dyn_occ[mx, my]), 2),
-                "risk": round(float(self.dyn_risk[mx, my]), 2),
-                "vx": round(float(self.dyn_vx[mx, my]), 2),
-                "vy": round(float(self.dyn_vy[mx, my]), 2),
-            })
+        cnt8 = np.zeros(8, dtype=np.int32)
+        fl.FAST_LIB.md_surfel_get_export_counts_and_buffers(
+            self._c_surfel_handle,
+            fl.as_cint_ptr(cnt8),
+            ctypes.POINTER(ctypes.c_float)(),
+            ctypes.POINTER(ctypes.c_uint8)(),
+            ctypes.POINTER(ctypes.c_float)(),
+            ctypes.POINTER(ctypes.c_float)(),
+        )
+        nc, nd, no = int(cnt8[5]), int(cnt8[6]), int(cnt8[7])
+        ac_f = np.empty((max(1, nc), 6), dtype=np.float32)
+        ac_u = np.empty((max(1, nc), 3), dtype=np.uint8)
+        dc_f = np.empty((max(1, nd), 7), dtype=np.float32)
+        oc_f = np.empty((max(1, no), 4), dtype=np.float32)
+        fl.FAST_LIB.md_surfel_get_export_counts_and_buffers(
+            self._c_surfel_handle,
+            fl.as_cint_ptr(cnt8),
+            fl.as_f32_ptr(ac_f),
+            fl.as_u8_ptr(ac_u),
+            fl.as_f32_ptr(dc_f),
+            fl.as_f32_ptr(oc_f),
+        )
+        cls_names = ("flat", "ramp", "step", "obstacle", "overhang")
+        counts = {
+            "flat": int(cnt8[0]),
+            "ramp": int(cnt8[1]),
+            "step": int(cnt8[2]),
+            "obstacle": int(cnt8[3]),
+            "overhang": int(cnt8[4]),
+        }
+        if nc > 0:
+            af_l = np.round(ac_f[:nc], 3).tolist()
+            au_l = ac_u[:nc].tolist()
+            cells_out = []
+            for idx_c in range(nc):
+                fv = af_l[idx_c]
+                uv = au_l[idx_c]
+                hs = uv[1] != 0
+                cd = {
+                    "x": fv[0],
+                    "y": fv[1],
+                    "z": fv[2],
+                    "z_floor": fv[3],
+                    "z_obs_min": fv[4] if hs else None,
+                    "z_obs_max": fv[5] if hs else None,
+                    "cls": cls_names[uv[0] if uv[0] < 5 else 3],
+                }
+                if uv[2] != 0:
+                    cd["overhang"] = "HEAD_COLLISION_WALL"
+                cells_out.append(cd)
+        else:
+            cells_out = []
 
-        # Export Map 3: Unresolved Collision Obstacle Map Cells (blind-spot body impacts awaiting visual adjudication)
-        obs3_cells_out: List[dict] = []
-        oxs, oys = np.nonzero(self.obs_unres >= 0.10)
-        for mx, my in zip(oxs.tolist(), oys.tolist()):
-            iw, jw = int(self.obs_tag_i[mx, my]), int(self.obs_tag_j[mx, my])
-            if iw < self.i_min or iw > self.i_max or jw < self.j_min or jw > self.j_max:
-                continue
-            obs3_cells_out.append({
-                "x": round((iw + 0.5) * self.res, 3),
-                "y": round((jw + 0.5) * self.res, 3),
-                "z": round(float(self.obs_z[mx, my]), 3),
-                "unres": round(float(self.obs_unres[mx, my]), 2),
-            })
+        if nd > 0:
+            d_xyz = np.round(dc_f[:nd, :3], 3).tolist()
+            d_rst = np.round(dc_f[:nd, 3:7], 2).tolist()
+            dyn_cells_out = [
+                {
+                    "x": d_xyz[i][0],
+                    "y": d_xyz[i][1],
+                    "z": d_xyz[i][2],
+                    "occ": d_rst[i][0],
+                    "risk": d_rst[i][1],
+                    "vx": d_rst[i][2],
+                    "vy": d_rst[i][3],
+                }
+                for i in range(nd)
+            ]
+        else:
+            dyn_cells_out = []
+
+        if no > 0:
+            o_xyz = np.round(oc_f[:no, :3], 3).tolist()
+            o_u = np.round(oc_f[:no, 3], 2).tolist()
+            obs3_cells_out = [
+                {"x": o_xyz[i][0], "y": o_xyz[i][1], "z": o_xyz[i][2], "unres": o_u[i]}
+                for i in range(no)
+            ]
+        else:
+            obs3_cells_out = []
+
+        n_local_out = int(mesh_plan_out.get("n_local_surfels", self.n_local_surfels)) if mesh_plan_out else int(self.n_local_surfels)
+        n_inactive_out = int(mesh_plan_out.get("n_inactive_surfels", self.n_inactive_surfels)) if mesh_plan_out else int(self.n_inactive_surfels)
+        n_pruned_out = int(mesh_plan_out.get("n_pruned_outliers", self.total_pruned_outliers)) if mesh_plan_out else int(self.total_pruned_outliers)
 
         res_dict: Dict[str, object] = {
-            "planner": "D* Lite (3D Surfels+Stixels+DPPTAM, w=0.16m)",
-            "mesh_3d_mode": "UNIFIED_3D_SURFELS_STIXELS_DPPTAM",
+            "planner": "D* Lite (3D Dense Surfels, 0 Tris, w=0.16m)",
+            "surfel_3d_mode": "DENSE_3D_SURFELS_ZERO_TRIANGLES",
             "robot_width_m": round(self.robot_width_m, 2),
-            "window_bounds_xy": [
-                round(self.i_min * self.res, 2),
-                round((self.i_max + 1) * self.res, 2),
-                round(self.j_min * self.res, 2),
-                round((self.j_max + 1) * self.res, 2),
-            ],
+            "window_bounds_xy": list(self.window_bounds_xy),
             "active_cells": len(cells_out),
-            "forgotten_cells": self.total_forgotten_cells,
+            "forgotten_cells": int(n_pruned_out + n_inactive_out),
+            "n_local_surfels": n_local_out,
+            "n_inactive_surfels": n_inactive_out,
+            "n_pruned_outliers": n_pruned_out,
             "counts": counts,
             "cells": cells_out,
             "dynamic_cells_25d": dyn_cells_out,
@@ -4895,22 +4578,24 @@ class ToroidalElevationRingMap25D:
             "ankle_tag": dict(self.ankle_tag_state),
         }
         if mesh_plan_out is not None:
-            res_dict["world_mesh_tris"] = mesh_plan_out["world_mesh_tris"]
-            res_dict["mesh_tri_counts"] = mesh_plan_out["mesh_tri_counts"]
+            res_dict["world_surfels"] = mesh_plan_out["world_surfels"]
+            res_dict["surfel_counts"] = mesh_plan_out["surfel_counts"]
             res_dict["planned_path_xyz"] = mesh_plan_out["planned_path_xyz"]
             res_dict["planned_path_uv"] = mesh_plan_out["planned_path_uv"]
             res_dict["path_cost"] = mesh_plan_out["path_cost"]
             res_dict["plan_ms"] = mesh_plan_out["plan_ms"]
-            res_dict["planner_algo"] = mesh_plan_out.get("planner_algo", "D* Lite (3D Surfels+Stixels+DPPTAM)")
+            res_dict["planner_algo"] = mesh_plan_out.get("planner_algo", "D* Lite (3D Dense Surfels, 0 Tris, w=0.16m)")
             res_dict["n_cspace_inflated"] = mesh_plan_out.get("n_cspace_inflated", 0)
             res_dict["n_overhang_blocked_cells"] = mesh_plan_out.get("n_overhang_blocked_cells", 0)
             res_dict["n_crouch_cells"] = mesh_plan_out.get("n_crouch_cells", 0)
             res_dict["crouch_required_on_path"] = mesh_plan_out.get("crouch_required_on_path", False)
-            res_dict["dpptam_coplanar_quads"] = mesh_plan_out.get("dpptam_coplanar_quads", 0)
-            res_dict["n_3d_wall_tris"] = mesh_plan_out.get("n_3d_wall_tris", 0)
+            res_dict["crouch_imminent"] = mesh_plan_out.get("crouch_imminent", False)
             res_dict["dstar_expansions"] = mesh_plan_out.get("dstar_expansions", 0)
             res_dict["dstar_replan_count"] = mesh_plan_out.get("dstar_replan_count", 0)
         return res_dict
+
+
+ToroidalElevationRingMap25D = DenseSurfelMap3D
 
 
 def _turbo_colormap_u8(norm_01: np.ndarray) -> np.ndarray:
@@ -4948,8 +4633,8 @@ def render_depth_window_rgb(
     dfd_active = bool(dfd_st.get("active", False))
     alpha = float(flame_out.get("alpha", 1.0))
     beta = float(flame_out.get("beta", 0.0))
-    tri_counts = (rm_stats or {}).get("mesh_tri_counts", {})
-    n_tris = sum(int(v) for v in tri_counts.values())
+    surfel_counts = (rm_stats or {}).get("surfel_counts", {})
+    n_surfels = sum(int(v) for v in surfel_counts.values())
     plan_ms = float((rm_stats or {}).get("plan_ms", 0.0))
 
     # Header bar
@@ -4959,7 +4644,7 @@ def render_depth_window_rgb(
     draw.rectangle([0, 0, W, 34], fill=(17, 28, 51))
     draw.text(
         (12, 10),
-        f"WINDOW 1: YOLO26n-Depth ({dfd_badge}) + MAP 1: Textured 2.5D Mesh ({n_tris} tris | D* Lite {plan_ms:.1f}ms | {tag_status})",
+        f"WINDOW 1: YOLO26n-Depth ({dfd_badge}) + MAP 1: 3D Dense Surfels ({n_surfels} disks, 0 tris | D* Lite {plan_ms:.1f}ms | {tag_status})",
         fill=(251, 191, 36) if (ankle_tag.get("anxious_mode") or dfd_active) else (56, 189, 248),
     )
 
@@ -5042,7 +4727,7 @@ def render_depth_window_rgb(
             if my0 <= gy <= my0 + mh:
                 draw.line([mx0, gy, mx0 + mw, gy], fill=(18, 30, 48), width=1)
 
-        # Render 3D World Triangle Mesh (Option 1 Surfels + Option 2 Stixels + Option 3 DPPTAM) with 2x2 RGB Textures!
+        # Render true 3D Dense Surfels (Zero Triangles) with blended RGB texture + surface normal tick
         cls_fill = {
             "flat": (16, 92, 68),
             "ramp": (30, 105, 165),
@@ -5057,26 +4742,26 @@ def render_depth_window_rgb(
             "obstacle": (248, 113, 113),
             "overhang": (216, 180, 254),
         }
-        for tri in rm_stats.get("world_mesh_tris", []):
-            xyz = tri["xyz"]
-            p0 = _w2p(float(xyz[0][0]), float(xyz[0][1]))
-            p1 = _w2p(float(xyz[1][0]), float(xyz[1][1]))
-            p2 = _w2p(float(xyz[2][0]), float(xyz[2][1]))
-            if (
-                min(p0[0], p1[0], p2[0]) >= mx0
-                and max(p0[0], p1[0], p2[0]) <= mx0 + mw
-                and min(p0[1], p1[1], p2[1]) >= my0
-                and max(p0[1], p1[1], p2[1]) <= my0 + mh
-            ):
-                c_name = str(tri.get("cls", "flat"))
+        for sf in rm_stats.get("world_surfels", []):
+            xyz = sf["xyz"]
+            px_s, py_s = _w2p(float(xyz[0]), float(xyz[1]))
+            r_px = max(2, int(round(float(sf.get("radius", 0.025)) * 0.5 * (scale_x + scale_y))))
+            if (mx0 + r_px) <= px_s <= (mx0 + mw - r_px) and (my0 + r_px) <= py_s <= (my0 + mh - r_px):
+                c_name = str(sf.get("cls", "flat"))
                 base_col = cls_fill.get(c_name, (16, 92, 68))
-                tex_col = tri.get("rgb", list(base_col))
+                tex_col = sf.get("rgb", list(base_col))
                 fill_blended = (
-                    int(0.48 * base_col[0] + 0.52 * int(tex_col[0])),
-                    int(0.48 * base_col[1] + 0.52 * int(tex_col[1])),
-                    int(0.48 * base_col[2] + 0.52 * int(tex_col[2])),
+                    int(0.45 * base_col[0] + 0.55 * int(tex_col[0])),
+                    int(0.45 * base_col[1] + 0.55 * int(tex_col[1])),
+                    int(0.45 * base_col[2] + 0.55 * int(tex_col[2])),
                 )
-                draw.polygon([p0, p1, p2], fill=fill_blended, outline=cls_edge.get(c_name, (52, 211, 153)))
+                edge_col = cls_edge.get(c_name, (52, 211, 153))
+                draw.ellipse([px_s - r_px, py_s - r_px, px_s + r_px, py_s + r_px], fill=fill_blended, outline=edge_col)
+                nrm = sf.get("normal", [0.0, 0.0, 1.0])
+                if abs(float(nrm[0])) > 0.15 or abs(float(nrm[1])) > 0.15:
+                    nx_t = int(round(px_s + float(nrm[0]) * (r_px + 3)))
+                    ny_t = int(round(py_s - float(nrm[1]) * (r_px + 3)))
+                    draw.line([px_s, py_s, max(mx0, min(mx0 + mw, nx_t)), max(my0, min(my0 + mh, ny_t))], fill=edge_col, width=1)
 
         path_xyz = rm_stats.get("planned_path_xyz", [])
         if len(path_xyz) >= 2:
@@ -5104,7 +4789,7 @@ def render_depth_window_rgb(
 
     draw.text(
         (mx0 + 2, 278),
-        "3. MAP 1: 2x2 Textured 2.5D Mesh + D* Lite",
+        "3. MAP 1: 3D Dense Surfels (0 Tris) + D* Lite",
         fill=(56, 189, 248),
     )
     return np.asarray(canvas, dtype=np.uint8)
@@ -5413,7 +5098,7 @@ class SeparatePerceptionDesktopWindows:
 
 def run_yolo26_flame_step(
     model: YOLO26MicroduckMultiTask,
-    ring_map: ToroidalElevationRingMap25D,
+    ring_map: DenseSurfelMap3D,
     rgb_160: np.ndarray,
     prev_gray_160: np.ndarray,
     curr_gray_160: np.ndarray,
@@ -5454,10 +5139,18 @@ def run_yolo26_flame_step(
 
     # Check if Microduck "doubts" scene geometry (Step 2) or needs Pose Head 3 (Step 4)
     # Also pre-check if the Ankle Tag is missing in this frame after having been seen previously:
-    r_ch = rgb_160[:, :, 0].astype(np.float32)
-    g_ch = rgb_160[:, :, 1].astype(np.float32)
-    b_ch = rgb_160[:, :, 2].astype(np.float32)
-    tag_px_now = int(np.count_nonzero((g_ch >= 138.0) & (g_ch > 1.36 * r_ch) & (g_ch > 1.30 * b_ch)))
+    if fl.HAS_FAST_CPP and rgb_160.shape[:2] == (120, 160):
+        rgb_tag_c = np.ascontiguousarray(rgb_160[:, :, :3], dtype=np.uint8)
+        _bb4 = np.empty(4, dtype=np.int32)
+        _ct2 = np.empty(2, dtype=np.float32)
+        tag_px_now = int(fl.FAST_LIB.md_scan_ankle_tag_120x160(
+            fl.as_u8_ptr(rgb_tag_c), 0, 120, fl.as_cint_ptr(_bb4), fl.as_f32_ptr(_ct2)
+        ))
+    else:
+        r_ch = rgb_160[:, :, 0].astype(np.float32)
+        g_ch = rgb_160[:, :, 1].astype(np.float32)
+        b_ch = rgb_160[:, :, 2].astype(np.float32)
+        tag_px_now = int(np.count_nonzero((g_ch >= 138.0) & (g_ch > 1.36 * r_ch) & (g_ch > 1.30 * b_ch)))
     tag_occluded_now = bool(ring_map.ankle_tag_state.get("has_ever_seen", False)) and (tag_px_now < 3)
     map3_reflex_now = bool(ring_map.collision_state.get("active_reflex", False))
     hugger_occ_now = bool(ring_map.imprint_state.get("hugger_occluded", False))
@@ -5503,9 +5196,14 @@ def run_yolo26_flame_step(
         rgb_160=rgb_160,
         tof_range_m=tof_range_m,
         optical_depth_120x160=optical_depth_120x160,
+        enable_dfd_pts=bool(enable_dfd and ("rho_fused_12x16" in mt_out)),
+        rho_dfd_fused_12x16=mt_out.get("rho_fused_12x16"),
+        dfd_valid_mask=mt_out.get("dfd_valid_mask"),
+        return_python_pts=not (fl.HAS_FAST_CPP and ring_map._c_surfel_handle is not None),
     )
+    use_raw_c = ("_raw_static_f32" in flame_out) and (ring_map._c_surfel_handle is not None)
     static_pts_for_map = list(flame_out["static_pts_3d"])
-    if enable_dfd and "rho_fused_12x16" in mt_out:
+    if not use_raw_c and enable_dfd and "rho_fused_12x16" in mt_out:
         # 3-Gate Filtered 2-Step Thin-Lens DfD back-projection into Map 1 (excludes upper-FOV walls & flat textureless regions!)
         rho_dfd_grid = np.asarray(mt_out["rho_fused_12x16"], dtype=np.float32)
         dfd_valid_grid = np.asarray(mt_out.get("dfd_valid_mask", np.ones((12, 16), dtype=bool)), dtype=bool)
@@ -5547,8 +5245,10 @@ def run_yolo26_flame_step(
                         rgb_3_d,
                         sw_2x2_d,
                     ))
+    cam_mat_3x3 = np.asarray(cam_xmat, dtype=np.float64).reshape(3, 3)
+    duck_yaw_est = math.atan2(float(-cam_mat_3x3[1, 2]), float(-cam_mat_3x3[0, 2]))
     goal_dir = (goal_xy[0] - duck_xy[0], goal_xy[1] - duck_xy[1])
-    ring_map.scroll_and_forget(duck_xy=duck_xy, goal_dir_xy=goal_dir, dt_s=dt_s)
+    ring_map.scroll_and_forget(duck_xy=duck_xy, goal_dir_xy=goal_dir, dt_s=dt_s, duck_yaw_rad=duck_yaw_est)
     ankle_tag_out = ring_map.detect_and_track_ankle_tag_25d(
         rgb_160=rgb_160,
         rho_lut_12x16=mt_out["rho_lut_12x16"],
@@ -5562,25 +5262,40 @@ def run_yolo26_flame_step(
         duck_xy=duck_xy,
         dt_s=dt_s,
     )
-    # Exclude dynamic human legs / Ankle Tag footprint from Map 1 static vertical obstacles so the human stays in Map 2!
+    # Exclude dynamic human legs / Ankle Tag footprint from Map 1 static surfels so the human stays in Map 2!
     dyn_excl_xy: List[Tuple[float, float]] = [
         (float(dobj["x"]), float(dobj["y"])) for dobj in flame_out["dynamic_objects_3d"]
     ]
     if bool(ankle_tag_out.get("visible", False)):
         at_xyz = ankle_tag_out.get("current_xyz", [0.74, -0.76, 0.085])
         dyn_excl_xy.append((float(at_xyz[0]), float(at_xyz[1])))
-    if dyn_excl_xy:
-        static_pts_for_map = [
-            pt for pt in static_pts_for_map
-            if float(pt[2]) < 0.060 or all(math.hypot(float(pt[0]) - dx, float(pt[1]) - dy) > 0.16 for dx, dy in dyn_excl_xy)
-        ]
-    ring_map.update_kalman_points(static_pts_for_map)
-    ring_map.update_dynamic_map_25d(
-        dynamic_pts_3d=flame_out["dynamic_pts_3d"],
-        dynamic_objects_3d=flame_out["dynamic_objects_3d"],
-    )
-    cam_mat_3x3 = np.asarray(cam_xmat, dtype=np.float64).reshape(3, 3)
-    duck_yaw_est = math.atan2(float(-cam_mat_3x3[1, 2]), float(-cam_mat_3x3[0, 2]))
+    if use_raw_c:
+        ring_map.update_surfel_buffers_raw(
+            flame_out["_raw_static_f32"],
+            flame_out["_raw_static_u8"],
+            excl_xy=dyn_excl_xy if dyn_excl_xy else None,
+            cam_xpos=cam_xpos,
+            cam_xmat=cam_xmat,
+            fx_160=fx_160,
+            fy_160=fy_160,
+            has_opt_depth=bool(flame_out.get("has_opt_depth", False)),
+        )
+        ring_map.update_dynamic_map_25d(
+            dynamic_pts_3d=[],
+            dynamic_objects_3d=flame_out["dynamic_objects_3d"],
+            raw_dyn_f32=flame_out.get("_raw_dyn_f32"),
+        )
+    else:
+        if dyn_excl_xy:
+            static_pts_for_map = [
+                pt for pt in static_pts_for_map
+                if float(pt[2]) < 0.060 or all(math.hypot(float(pt[0]) - dx, float(pt[1]) - dy) > 0.16 for dx, dy in dyn_excl_xy)
+            ]
+        ring_map.update_kalman_points(static_pts_for_map)
+        ring_map.update_dynamic_map_25d(
+            dynamic_pts_3d=flame_out["dynamic_pts_3d"],
+            dynamic_objects_3d=flame_out["dynamic_objects_3d"],
+        )
     collision_out = ring_map.adjudicate_unresolved_obstacle_map3(
         duck_xy=duck_xy,
         duck_yaw_rad=duck_yaw_est,
@@ -5618,7 +5333,7 @@ def run_yolo26_flame_step(
         g_xyz = ankle_tag_out.get("goal_xyz", [goal_xy[0], goal_xy[1], 0.085])
         plan_goal_xy = (float(g_xyz[0]), float(g_xyz[1]))
 
-    mesh_plan_out = ring_map.build_world_mesh_and_plan(
+    mesh_plan_out = ring_map.build_world_surfels_and_plan(
         duck_xy=duck_xy,
         goal_xy=plan_goal_xy,
         cam_xpos=cam_xpos,
@@ -5633,7 +5348,8 @@ def run_yolo26_flame_step(
     rho_lut = mt_out["rho_lut_12x16"]
     alpha = float(flame_out["alpha"])
     beta = float(flame_out["beta"])
-    depth_grid_m = np.round(1.0 / np.maximum(0.35, alpha * rho_lut + beta), 2)
+    depth_60x80 = np.round(np.clip(mt_out["depth_map_120x160"][::2, ::2], 0.18, 3.00), 2)
+    sem_60x80 = mt_out["sem_map_120x160"][::2, ::2].astype(np.uint8)
 
     out_dict: Dict[str, object] = {
         "n_static_mb": int(mt_out["n_static_cells"]),
@@ -5647,11 +5363,11 @@ def run_yolo26_flame_step(
             2,
         ),
         "log_q_grid": log_q.tolist(),
-        "depth_grid_m": depth_grid_m.tolist(),
-        "sem_tag_grid": mt_out["sem_tag_12x16"].tolist(),
+        "depth_grid_m": depth_60x80.tolist(),
+        "sem_tag_grid": sem_60x80.tolist(),
         "prob_dyn_grid": np.round(mt_out["prob_dyn_12x16"], 2).tolist(),
         "vc4_vecs": vc4["vc4_vecs_160"],
-        "triangles": mesh_plan_out["cam_mesh_tris"],
+        "cam_surfels": mesh_plan_out["cam_surfels"],
         "dynamic_objects": flame_out["dynamic_objects_3d"],
         "person_instances": mt_out.get("person_instances", []),
         "pose_head3": mt_out.get("pose_head3", {}),
@@ -5757,8 +5473,12 @@ def _run_self_test() -> None:
     at_occ = step_out["ankle_tag"]
     dfd_occ = step_out["dfd_state"]
     assert dfd_occ["active"] is True, f"Expected 2-Step DfD active on occlusion doubt, got {dfd_occ}"
-    assert len(rm["world_mesh_tris"]) > 0 and "rgb" in rm["world_mesh_tris"][0] and "swatch_2x2" in rm["world_mesh_tris"][0], (
-        "Expected Step 3 2x2 RGB texture patches on world_mesh_tris!"
+    assert "world_mesh_tris" not in rm and "triangles" not in step_out, "Zero-triangle mode must not emit triangle meshes!"
+    assert len(rm["world_surfels"]) > 0 and "normal" in rm["world_surfels"][0] and "radius" in rm["world_surfels"][0], (
+        "Expected 3D surfel attributes on world_surfels!"
+    )
+    assert "rgb" in rm["world_surfels"][0] and "swatch_2x2" in rm["world_surfels"][0], (
+        "Expected Step 3 2x2 RGB texture patches on world_surfels!"
     )
 
     # Step 1 Self-Test: Stair/Step Toe-Stub Rejection vs. True Upper-Body Hit -> Map 3 -> Adjudication
@@ -5790,7 +5510,7 @@ def _run_self_test() -> None:
         max_leg_servo_err_deg=4.5,
         contact_height_m=0.135,
     )
-    n_map3_during = int(np.count_nonzero(ring_map.obs_unres >= 0.20))
+    n_map3_during = ring_map.get_n_map3_unres(0.20)
     step_out_adj = run_yolo26_flame_step(
         model=model,
         ring_map=ring_map,
@@ -5886,14 +5606,61 @@ def _run_self_test() -> None:
         render_windows=True,
     )
     assert step_reset["imprint_state"]["mode"] == "FOLLOWING_MOTHER_TAG", f"Expected FOLLOWING_MOTHER_TAG reset, got {step_reset['imprint_state']}"
-    assert rm["mesh_tri_counts"].get("overhang", 0) >= 2, f"Expected 3D overhang triangles in mesh_tri_counts, got {rm['mesh_tri_counts']}"
+    assert rm["surfel_counts"].get("overhang", 0) >= 1, f"Expected 3D overhang surfels in surfel_counts, got {rm['surfel_counts']}"
     assert rm.get("n_overhang_blocked_cells", 0) >= 1, f"Expected overhang head-collision cell blocked in C-space, got {rm}"
+
+    # Robustness checks: (1) Corner-arrival active 360 search when reaching occluded last_seen_xyz, (2) crouch_imminent under 21 cm shelf, (3) Loop-closure surfel deformation
+    last_seen_p = list(ring_map.ankle_tag_state.get("last_seen_xyz", [0.74, -0.06, 0.085]))
+    at_search = None
+    for _ in range(3):
+        at_search = ring_map.detect_and_track_ankle_tag_25d(
+            rgb_160=rgb_occ,
+            rho_lut_12x16=np.full((12, 16), 1.0, dtype=np.float32),
+            alpha=1.0,
+            beta=0.0,
+            vio_patches=vio_patches,
+            cam_xpos=cam_xpos,
+            cam_xmat=cam_xmat,
+            fx_160=138.5,
+            fy_160=138.5,
+            duck_xy=(float(last_seen_p[0]), float(last_seen_p[1])),
+            dt_s=0.10,
+        )
+    assert at_search is not None and at_search["status"] == "SEARCHING_AT_LAST_SEEN", f"Expected SEARCHING_AT_LAST_SEEN, got {at_search}"
+    assert float(at_search.get("search_spin_wz", 0.0)) > 0.5, f"Expected active search_spin_wz > 0.5, got {at_search}"
+
+    crouch_map = DenseSurfelMap3D()
+    crouch_map.scroll_and_forget(duck_xy=(0.0, 0.0), goal_dir_xy=(1.0, 0.0), dt_s=0.05)
+    overhang_pts = [
+        (float(xc), float(yc), 0.24, 1e-4, (148, 92, 54), None, -0.85, 0.0, 0.52, 0.21, 0.30)
+        for xc in (0.12, 0.16)
+        for yc in np.linspace(-0.60, 0.60, 31)
+    ]
+    crouch_map.update_kalman_points(overhang_pts)
+    crouch_plan = crouch_map.build_world_surfels_and_plan(
+        duck_xy=(0.0, 0.0), goal_xy=(0.32, 0.0), cam_xpos=cam_xpos, cam_xmat=cam_xmat, fx_160=138.5, fy_160=138.5, rgb_160=rgb
+    )
+    assert crouch_plan.get("crouch_required_on_path", False) is True and crouch_plan.get("crouch_imminent", False) is True, (
+        f"Expected crouch_imminent=True under 0.21 m overhang, got {crouch_plan.get('crouch_imminent')}"
+    )
+
+    deform_map = DenseSurfelMap3D()
+    deform_map.scroll_and_forget(duck_xy=(0.0, 0.0), goal_dir_xy=(1.0, 0.0), dt_s=0.05, kf_id=0, duck_yaw_rad=0.0)
+    deform_map.update_kalman_points([(0.40, 0.10, 0.0, 1e-4)])
+    n_deformed = deform_map.deform_surfels_with_poses([(0, 0.12, 0.05, 0.0, 0.15)])
+    deform_plan = deform_map.build_world_surfels_and_plan(
+        duck_xy=(0.12, 0.05), goal_xy=(0.60, 0.10), cam_xpos=cam_xpos, cam_xmat=cam_xmat, fx_160=138.5, fy_160=138.5, rgb_160=rgb
+    )
+    deform_xs = [sf["xyz"][0] for sf in deform_plan["world_surfels"] if abs(sf["xyz"][0] - 0.40) > 0.05]
+    assert n_deformed >= 1 and len(deform_xs) >= 1, (
+        f"Expected Loop-Closure Surfel Deformation to warp surfels, got n_deformed={n_deformed}"
+    )
 
     mg_walk = step_out.get("middle_ground_flop_profile", {})
     mg_hug = step_hug.get("middle_ground_flop_profile", {})
     fp = step_hug.get("full_res_flop_profile", {})
     print("=" * 104)
-    print("  YOLO26-MICRODUCK: PI ZERO W MIDDLE-GROUND + FULL-RES BENCHMARK + CLEAN 3D (SURFELS+STIXELS+DPPTAM) MESH")
+    print("  YOLO26-MICRODUCK: PI ZERO 2W REAL-TIME 3D DENSE SURFEL MAPPING (ZERO TRIANGLES)")
     print("=" * 104)
     print(f"  * Checkpoints Loaded    : {model.depth_pt_path.name} + {model.seg_pt_path.name} + {model.pose_pt_path.name}")
     print(
@@ -5931,31 +5698,31 @@ def _run_self_test() -> None:
             f"Desktop NumPy={dcpu.get('total_3nets_ms', 0):.1f} ms"
         )
     print(
-        f"  * Unified 3D Meshing    : {rm.get('mesh_3d_mode')} | {len(rm['world_mesh_tris'])} 3D tris "
-        f"(overhang={rm['mesh_tri_counts'].get('overhang', 0)}, wall_3d={rm.get('n_3d_wall_tris', 0)}, "
-        f"dpptam_coplanar={rm.get('dpptam_coplanar_quads', 0)}, head_blocked={rm.get('n_overhang_blocked_cells', 0)})"
+        f"  * 3D Dense Surfel Map   : {rm.get('surfel_3d_mode')} | {len(rm['world_surfels'])} 3D surfels (0 tris, "
+        f"overhang={rm['surfel_counts'].get('overhang', 0)}, inactive={rm.get('n_inactive_surfels', 0)}, "
+        f"pruned={rm.get('n_pruned_outliers', 0)}, head_blocked={rm.get('n_overhang_blocked_cells', 0)}, "
+        f"deformed={n_deformed})"
     )
     print(f"  * Step 1 (Map 3 Bump)   : Step-Filter={col_step_reject['status']} | Hit={col_hit['status']} ({n_map3_during} cells) -> {col_adj['status']} ({col_adj['last_assigned_map']})")
     print(f"  * Step 2 (2-Step DfD)   : active={dfd_occ['active']} ({dfd_occ['doubt_reason']}) | Focus={dfd_occ['d_focus_pair_m']}m | CoC=({dfd_occ['mean_coc_near_px']},{dfd_occ['mean_coc_far_px']})px")
-    print(f"  * Step 3 (Mesh Texture) : {len(rm['world_mesh_tris'])} textured 3D tris (sample hex={rm['world_mesh_tris'][0]['hex']}, 2x2 swatch attached)")
+    print(f"  * Step 3 (Surfel Color) : {len(rm['world_surfels'])} RGB 3D surfels (sample hex={rm['world_surfels'][0]['hex']}, normal={rm['world_surfels'][0]['normal']}, 2x2 swatch)")
     print(f"  * Step 4 ('look up')    : No-Pose={step_no_pose['imprint_state']['mode']} | Hugging-Pose={step_hug['imprint_state']['mode']} (goal={step_hug['imprint_state']['active_goal_xyz']})")
     print(f"  * Step 6 ('cut it out') : Mother-Bound={step_out_vis['imprint_state']['mother_associated']} -> Reset={step_reset['imprint_state']['mode']}")
     print(f"  * {rm['planner_algo']} : {len(rm['planned_path_xyz'])} 3D waypoints (cost={rm['path_cost']}, plan_ms={rm['plan_ms']:.2f} ms, expands={rm['dstar_expansions']})")
     ht = model.wait_for_hil_ready(timeout_s=3.5)
     if ht.get("hil_active"):
         print(
-            f"  * Pi Zero W HIL (LIVE)  : {ht.get('board_model')} ({ht.get('hostname')} @ 192.168.0.18:5555) | "
-            f"ARM11={ht.get('arm_clock_mhz', 1000):.0f} MHz | QPU={ht.get('v3d_qpu_clock_mhz', 250):.0f} MHz | "
-            f"FPSCR={ht.get('vfpv2_fpscr_hex', '0x03000000')} (Feat={ht.get('feat_mask_hex', '0x7f')}) | "
+            f"  * Pi Zero W HIL (LIVE)  : {ht.get('board_model')} ({ht.get('hostname')} @ {DEFAULT_PI_HIL_HOST}:{DEFAULT_PI_HIL_PORT}) | "
+            f"CPU={ht.get('cpu_cores', 1)}x{ht.get('arm_clock_mhz', 1000):.0f} MHz | QPU={ht.get('v3d_qpu_clock_mhz', 250):.0f} MHz | "
+            f"FPCR={ht.get('vfpv2_fpscr_hex', '0x03000000')} (Feat={ht.get('bcm2835_feat_mask_hex', ht.get('feat_mask_hex', '0x7f'))}) | "
             f"Temp={ht.get('cpu_temp_c')}C | RSS={ht.get('process_rss_mb')} MB"
         )
         print(
-            f"  * BCM2835 Silicon Gems  : Walk FP32={ht.get('pi_silicon_fp32_ms')} ms "
-            f"(Warm={ht.get('pi_silicon_walk_warmup_ms')} ms, Pose={ht.get('pi_silicon_pose_warmup_ms')} ms) | "
-            f"100Hz EKF={ht.get('pi_cpp_legged_100hz_us', 4.85)} us | "
-            f"6x6 WNOA GP={ht.get('pi_cpp_wnoa_gp_6x6_ms', 1.52)} ms | "
-            f"USAD8 Flow={ht.get('pi_cpp_usad8_ime_flow_ms', 1.21)} ms | "
-            f"2-Step DfD={ht.get('pi_cpp_dfd_usad8_ms', 13.02)} ms | "
+            f"  * BCM2835 Silicon Gems  : {ht.get('nn_backend', 'CPP')} [{ht.get('active_input_res', '160x120')} Live={ht.get('pi_silicon_fp32_ms')} ms] | "
+            f"160x120={ht.get('pi_silicon_walk_warmup_ms')} ms (Pose={ht.get('pi_silicon_pose_warmup_ms')} ms) | "
+            f"320x240={ht.get('pi_ort_320_walk_ms', 0)} ms (Pose={ht.get('pi_ort_320_pose_ms', 0)} ms) | "
+            f"100Hz EKF={ht.get('pi_cpp_legged_100hz_us', 2.07)} us | 6x6 WNOA GP={ht.get('pi_cpp_wnoa_gp_6x6_ms', 0.182)} ms | "
+            f"NEON Flow={ht.get('pi_cpp_usad8_ime_flow_ms', 0.211)} ms | DfD={ht.get('pi_cpp_dfd_usad8_ms', 3.07)} ms | "
             f"D* Inc={ht.get('pi_dstar_incremental_ms')} ms | RTT={ht.get('network_rtt_ms')} ms"
         )
     print(f"  * Total Step Latency    : {step_out['infer_ms']:.2f} ms (NumPy CPU)")

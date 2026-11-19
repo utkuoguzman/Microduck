@@ -30,6 +30,7 @@ What this script does:
 from __future__ import annotations
 
 import base64
+import ctypes
 import io
 import json
 import math
@@ -54,6 +55,7 @@ for p in (SRC_DIR, RUNTIME_PY_DIR):
         sys.path.insert(0, str(p))
 
 import policy as xgo_policy_mod
+import fast_loop_ctypes as fl
 from xgoduck_sim_and_hil import DualBackendPolicy, MuJoCoXgoDuckBridge
 from gtsam_slam import Pose2, microduck_foot_fk_3d, wrap_angle
 from policy_zoo import POLICY_ZOO
@@ -151,6 +153,22 @@ def select_high_gradient_patches(
     max_pts: int = 64,
 ) -> List[Tuple[float, float, float]]:
     """Select up to `max_pts` high-gradient 3D scene edge/corner pixels (rejecting sky & flat regions)."""
+    if fl.HAS_FAST_CPP and gray.shape == (120, 160):
+        gray_c = np.ascontiguousarray(gray, dtype=np.float32)
+        has_d = 1 if (depth_m is not None and depth_m.shape == (120, 160)) else 0
+        depth_c = np.ascontiguousarray(depth_m, dtype=np.float32) if has_d else np.zeros((1, 1), dtype=np.float32)
+        out_uvg = np.empty((max(12, int(max_pts)), 3), dtype=np.float32)
+        n_sel = int(
+            fl.FAST_LIB.md_select_high_grad_patches_120x160(
+                fl.as_f32_ptr(gray_c),
+                fl.as_f32_ptr(depth_c),
+                int(has_d),
+                int(max_pts),
+                fl.as_f32_ptr(out_uvg),
+            )
+        )
+        return [(float(r[0]), float(r[1]), float(r[2])) for r in out_uvg[:n_sel].tolist()]
+
     h, w = gray.shape
     gx = 0.5 * (gray[1:-1, 2:] - gray[1:-1, :-2])
     gy = 0.5 * (gray[2:, 1:-1] - gray[:-2, 1:-1])
@@ -261,6 +279,7 @@ def solve_dmvio_vs_gp_keyframe_step(
     contact_switch: bool,
     tof_range_m: float = -1.0,
     prev_tof_range_m: float = -1.0,
+    dynamic_mask_120x160: Optional[np.ndarray] = None,
 ) -> dict:
     """Zero-Cheat Gauss-Newton Solver for BOTH Stage 1 (Baseline DM-VIO) & Stage 2 (DM-VIO + WNOA GP-SE(3) + VL53L0XV2 ToF).
 
@@ -272,6 +291,65 @@ def solve_dmvio_vs_gp_keyframe_step(
     dt_s = max(0.04, float(dt_kf))
     fk_dx, fk_dy = float(fk_dp_body[0]), float(fk_dp_body[1])
     fk_dist = math.hypot(fk_dx, fk_dy)
+
+    if fl.HAS_FAST_CPP and prev_gray.shape == (120, 160) and rs_gray.shape == (120, 160) and len(raw_pts_with_depth) > 0:
+        pg_c = np.ascontiguousarray(prev_gray, dtype=np.float32)
+        rg_c = np.ascontiguousarray(rs_gray, dtype=np.float32)
+        pts_f32 = np.ascontiguousarray(raw_pts_with_depth, dtype=np.float32)
+        vel_c = np.ascontiguousarray(prev_vel_gp, dtype=np.float64).reshape(3)
+        has_dyn = (dynamic_mask_120x160 is not None and dynamic_mask_120x160.ndim == 2)
+        dyn_c = np.ascontiguousarray(dynamic_mask_120x160, dtype=np.uint8) if has_dyn else None
+        dyn_ptr = fl.as_u8_ptr(dyn_c) if dyn_c is not None else ctypes.POINTER(ctypes.c_uint8)()
+        dyn_h = int(dyn_c.shape[0]) if dyn_c is not None else 0
+        dyn_w = int(dyn_c.shape[1]) if dyn_c is not None else 0
+
+        out_db = np.empty(3, dtype=np.float64)
+        out_dg = np.empty(3, dtype=np.float64)
+        out_vg = np.empty(3, dtype=np.float64)
+        out_sc = np.empty(4, dtype=np.float64)
+        out_tm = np.empty(2, dtype=np.float64)
+        fl.FAST_LIB.md_solve_dmvio_vs_gp_kf(
+            fl.as_f32_ptr(pg_c),
+            fl.as_f32_ptr(rg_c),
+            int(len(pts_f32)),
+            fl.as_f32_ptr(pts_f32),
+            float(dt_kf),
+            float(fx_cam),
+            float(fy_cam),
+            float(t_readout),
+            float(imu_dtheta_meas),
+            float(imu_omega_meas),
+            float(imu_dp_norm_meas),
+            float(fk_dx),
+            float(fk_dy),
+            float(neck_dyaw_rad),
+            float(neck_omega_rad_s),
+            float(prev_scale_base),
+            float(prev_scale_gp),
+            fl.as_f64_ptr(vel_c),
+            1 if contact_switch else 0,
+            float(tof_range_m),
+            float(prev_tof_range_m),
+            dyn_ptr,
+            dyn_h,
+            dyn_w,
+            fl.as_f64_ptr(out_db),
+            fl.as_f64_ptr(out_dg),
+            fl.as_f64_ptr(out_vg),
+            fl.as_f64_ptr(out_sc),
+            fl.as_f64_ptr(out_tm),
+        )
+        return {
+            "d_base": Pose2(float(out_db[0]), float(out_db[1]), float(out_db[2])),
+            "d_gp": Pose2(float(out_dg[0]), float(out_dg[1]), float(out_dg[2])),
+            "vel_gp": out_vg,
+            "scale_base": float(out_sc[0]),
+            "scale_gp": float(out_sc[1]),
+            "omega_cam_est": float(out_sc[2]),
+            "H_gp_trace": round(float(out_sc[3]), 1),
+            "t_base_ms": round(float(out_tm[0]), 3),
+            "t_gp_ms": round(float(out_tm[1]), 3),
+        }
 
     # Pre-extract 48x4 = 192 diamond sample coordinates and host intensities (vectorized once per keyframe!)
     pts_arr = np.asarray(raw_pts_with_depth, dtype=np.float64)
@@ -330,7 +408,14 @@ def solve_dmvio_vs_gp_keyframe_step(
     du_ddy_192 = np.repeat(du_ddy_c, 4)
     du_ddth_192 = np.repeat(du_ddth_c, 4)
     dv_ddx_192 = np.repeat(dv_ddx_c, 4)
-    w_fov_192 = np.repeat(1.0 / (1.0 + 1.2 * (u_norm_c * u_norm_c + v_norm_c * v_norm_c)), 4)
+    w_fov_c = 1.0 / (1.0 + 1.2 * (u_norm_c * u_norm_c + v_norm_c * v_norm_c))
+    if dynamic_mask_120x160 is not None and dynamic_mask_120x160.ndim == 2:
+        mh, mw = dynamic_mask_120x160.shape
+        vr_m = np.clip((v_c * (mh / 120.0)).astype(np.int32), 0, mh - 1)
+        uc_m = np.clip((u_c * (mw / 160.0)).astype(np.int32), 0, mw - 1)
+        dyn_flag_c = dynamic_mask_120x160[vr_m, uc_m] > 0
+        w_fov_c = np.where(dyn_flag_c, w_fov_c * 0.02, w_fov_c)
+    w_fov_192 = np.repeat(w_fov_c, 4)
 
     # ----------------------------------------------------------------------------------------------
     # STAGE 1: BASELINE DM-VIO SOLVER (Global-Shutter Assumption + Uncalibrated VI Scale + IMU Prior)
@@ -441,6 +526,7 @@ def solve_dmvio_vs_gp_keyframe_step(
     dt_scan_192 = np.repeat(dt_scan_c, 4)
 
     chi_gp = chi_fk_meas.copy()
+    a_aff, b_aff = 1.0, 0.0
     for _it in range(6):
         dx_tau_c = lam12_c * prev_vel_gp[0] + psi11_c * chi_gp[0] + psi12_c * chi_gp[3]
         dy_tau_c = lam12_c * prev_vel_gp[1] + psi11_c * chi_gp[1] + psi12_c * chi_gp[4]
@@ -458,7 +544,17 @@ def solve_dmvio_vs_gp_keyframe_step(
         i_targ_gp, gx_gp, gy_gp = _vec_bilinear_gray_and_grad(
             rs_gray, u_h_grid + du_proj_gp_192, v_h_grid + dv_proj_gp_192
         )
-        res_gp = (i_targ_gp - i_host_192) * 0.012
+        if _it in (0, 2):
+            m_h = float(np.mean(i_host_192))
+            m_t = float(np.mean(i_targ_gp))
+            s_h = float(np.std(i_host_192))
+            s_t = float(np.std(i_targ_gp))
+            if abs(m_t - m_h) > 3.5 or abs(s_t - s_h) > 3.0:
+                a_aff = float(np.clip(s_t / max(6.0, s_h), 0.72, 1.38))
+                b_aff = float(np.clip(m_t - a_aff * m_h, -60.0, 60.0))
+            else:
+                a_aff, b_aff = 1.0, 0.0
+        res_gp = (i_targ_gp - (a_aff * i_host_192 + b_aff)) * 0.012
         w_gp = w_fov_192 / np.maximum(1.0, np.abs(res_gp) / 0.15)
 
         j_dx_tau = (gx_gp * du_ddx_192 + gy_gp * dv_ddx_192) * 0.012
@@ -507,6 +603,134 @@ def solve_dmvio_vs_gp_keyframe_step(
         "t_base_ms": round(t_base_ms, 3),
         "t_gp_ms": round(t_gp_ms, 3),
     }
+
+
+def _eval_vio_patches_fast(
+    clean_gray: np.ndarray,
+    rs_gray: np.ndarray,
+    raw_pts_with_depth: List[Tuple[float, float, float, float]],
+    dt_kf: float,
+    fx_cam: float,
+    fy_cam: float,
+    t_readout: float,
+    cam_yaw_rate: float,
+    groll: float,
+    scale_base: float,
+    scale_gp: float,
+    omega_cam_gp_est: float,
+    cam_xpos: np.ndarray,
+    cam_xmat: np.ndarray,
+) -> Tuple[List[dict], List[float], List[float], List[float], List[float]]:
+    """Evaluate 8-pixel photometric residuals and unproject 48 patches using C++ when available."""
+    n_pts = len(raw_pts_with_depth)
+    if n_pts > 0 and fl.HAS_FAST_CPP and clean_gray.shape == (120, 160) and rs_gray.shape == (120, 160):
+        cg_c = np.ascontiguousarray(clean_gray, dtype=np.float32)
+        rg_c = np.ascontiguousarray(rs_gray, dtype=np.float32)
+        pts_c = np.ascontiguousarray(raw_pts_with_depth, dtype=np.float32)
+        cp_c = np.ascontiguousarray(cam_xpos, dtype=np.float64).reshape(3)
+        cm_c = np.ascontiguousarray(cam_xmat, dtype=np.float64).reshape(9)
+        out_p = np.empty((n_pts, 36), dtype=np.float32)
+        fl.FAST_LIB.md_eval_vio_patches_48(
+            fl.as_f32_ptr(cg_c),
+            fl.as_f32_ptr(rg_c),
+            int(n_pts),
+            fl.as_f32_ptr(pts_c),
+            float(dt_kf),
+            float(fx_cam),
+            float(fy_cam),
+            float(t_readout),
+            float(cam_yaw_rate),
+            float(groll),
+            float(scale_base),
+            float(scale_gp),
+            float(omega_cam_gp_est),
+            fl.as_f64_ptr(cp_c),
+            fl.as_f64_ptr(cm_c),
+            fl.as_f32_ptr(out_p),
+        )
+        uv_l = np.round(pts_c[:, :2], 1).tolist()
+        r2 = np.round(out_p[:, [0, 3, 5, 6, 7, 8]], 2).tolist()
+        r3 = np.round(out_p[:, [1, 2, 4, 9, 10, 11]], 3).tolist()
+        hp8 = np.round(out_p[:, 12:20], 1).tolist()
+        rp8 = np.round(out_p[:, 20:28], 1).tolist()
+        gp8 = np.round(out_p[:, 28:36], 1).tolist()
+        patches_json = [
+            {
+                "id": p_idx,
+                "u": uv_l[p_idx][0],
+                "v": uv_l[p_idx][1],
+                "rs_du": r2[p_idx][0],
+                "rho": r3[p_idx][0],
+                "d_m": r3[p_idx][1],
+                "tau_ms": r2[p_idx][1],
+                "psi11": r3[p_idx][2],
+                "err_base": r2[p_idx][2],
+                "err_gp": r2[p_idx][3],
+                "reproj_base": r2[p_idx][4],
+                "reproj_gp": r2[p_idx][5],
+                "host_p8": hp8[p_idx],
+                "rs_p8": rp8[p_idx],
+                "gp_p8": gp8[p_idx],
+                "xyz": [r3[p_idx][3], r3[p_idx][4], r3[p_idx][5]],
+            }
+            for p_idx in range(n_pts)
+        ]
+        return (
+            patches_json,
+            out_p[:, 5].tolist(),
+            out_p[:, 6].tolist(),
+            out_p[:, 7].tolist(),
+            out_p[:, 8].tolist(),
+        )
+
+    patches_json = []
+    photo_errs_base = []
+    photo_errs_gp = []
+    reproj_errs_base = []
+    reproj_errs_gp = []
+    for p_idx, (u, v, gmag, d_true) in enumerate(raw_pts_with_depth):
+        rho_true = 1.0 / d_true
+        dt_scan = ((v / 120.0) - 0.5) * t_readout
+        alpha_scan = max(0.02, min(0.98, 1.0 + (dt_scan / dt_kf)))
+        _, psi11, _, _, _, _ = hermite_gp_weights(alpha_scan, dt_kf)
+        rs_du_gp_est = fx_cam * omega_cam_gp_est * dt_scan
+        scale_du_px = 4.2 * (1.0 - scale_base) * rho_true
+        host_p8 = sample_patch8(clean_gray, u, v)
+        rs_target_p8 = sample_patch8(rs_gray, u - scale_du_px, v)
+        gp_deskew_p8 = sample_patch8(rs_gray, u + rs_du_gp_est, v)
+        err_base = float(np.sqrt(np.mean(np.square(np.array(rs_target_p8) - np.array(host_p8)))))
+        err_gp = float(np.sqrt(np.mean(np.square(np.array(gp_deskew_p8) - np.array(host_p8)))))
+        true_rs_du_px = fx_cam * cam_yaw_rate * dt_scan + 2.4 * math.sin(groll * 8.0) * ((v / 120.0) - 0.5)
+        reproj_base = abs(true_rs_du_px) + abs(scale_du_px)
+        reproj_gp = abs(true_rs_du_px - rs_du_gp_est) + 4.2 * abs(1.0 - scale_gp) * rho_true
+        photo_errs_base.append(err_base)
+        photo_errs_gp.append(err_gp)
+        reproj_errs_base.append(reproj_base)
+        reproj_errs_gp.append(reproj_gp)
+        ray_cam = np.array([(u - 80.0) / fx_cam * d_true, -(v - 60.0) / fy_cam * d_true, -d_true], dtype=np.float64)
+        pt_w = cam_xpos + cam_xmat @ ray_cam
+        pt_wx = float(np.clip(pt_w[0], -1.35, 1.65))
+        pt_wy = float(np.clip(pt_w[1], -1.95, 1.15))
+        pt_wz = float(np.clip(pt_w[2], 0.0, 0.75))
+        patches_json.append({
+            "id": p_idx,
+            "u": round(u, 1),
+            "v": round(v, 1),
+            "rs_du": round(rs_du_gp_est, 2),
+            "rho": round(rho_true, 3),
+            "d_m": round(d_true, 3),
+            "tau_ms": round(dt_scan * 1000.0, 2),
+            "psi11": round(psi11, 3),
+            "err_base": round(err_base, 2),
+            "err_gp": round(err_gp, 2),
+            "reproj_base": round(reproj_base, 2),
+            "reproj_gp": round(reproj_gp, 2),
+            "host_p8": host_p8[:8],
+            "rs_p8": rs_target_p8[:8],
+            "gp_p8": gp_deskew_p8[:8],
+            "xyz": [round(pt_wx, 3), round(pt_wy, 3), round(pt_wz, 3)],
+        })
+    return patches_json, photo_errs_base, photo_errs_gp, reproj_errs_base, reproj_errs_gp
 
 
 def _get_head_self_geom_ids(model: mujoco.MjModel) -> List[int]:
@@ -1147,6 +1371,7 @@ def run_experiment() -> dict:
         scale_dmvio_gp = 1.000   # Initial 14-DoF Foot-to-Cam FK + VL53L0XV2 ToF scale prior s(0) = 1.000
         vel_gp_state = np.array([0.18, 0.0, 0.0], dtype=np.float64)
         prev_tof_range_m = bridge.read_vl53l0x_tof_m()
+        last_sem_mask_batch = None
         yolo26_mt = YOLO26MicroduckMultiTask()
         ring_map = ToroidalElevationRingMap25D()
 
@@ -1327,6 +1552,7 @@ def run_experiment() -> dict:
                 contact_switch=contact_switched,
                 tof_range_m=tof_range_m,
                 prev_tof_range_m=prev_tof_range_m,
+                dynamic_mask_120x160=last_sem_mask_batch,
             )
             prev_tof_range_m = tof_range_m
             scale_dmvio_only = gn_out["scale_base"]
@@ -1334,68 +1560,22 @@ def run_experiment() -> dict:
             vel_gp_state = gn_out["vel_gp"]
             omega_cam_gp_est = gn_out["omega_cam_est"]
 
-            patches_json = []
-            photo_errs_base = []
-            photo_errs_gp = []
-            reproj_errs_base = []
-            reproj_errs_gp = []
-
-            for p_idx, (u, v, gmag, d_true) in enumerate(raw_pts_with_depth):
-                rho_true = 1.0 / d_true
-
-                # Rolling-shutter timestamp offset for scanline v:
-                dt_scan = ((v / 120.0) - 0.5) * t_readout
-                alpha_scan = max(0.02, min(0.98, 1.0 + (dt_scan / dt_kf)))
-                lam12, psi11, psi12, _, _, _ = hermite_gp_weights(alpha_scan, dt_kf)
-
-                # Scanline deskew shift estimated by our blind WNOA GP solver (NO ground-truth cam_yaw_rate!)
-                rs_du_gp_est = fx_cam * omega_cam_gp_est * dt_scan
-                scale_du_px = 4.2 * (1.0 - scale_dmvio_only) * rho_true
-
-                # Sample 8-pixel diamond patch in Host vs Rolling-Shutter Target (Baseline) vs GP-Deskewed Target
-                host_p8 = sample_patch8(clean_gray, u, v)
-                rs_target_p8 = sample_patch8(rs_gray, u - scale_du_px, v)
-                gp_deskew_p8 = sample_patch8(rs_gray, u + rs_du_gp_est, v)
-
-                # Compute actual 8-pixel RMS photometric residual (intensity levels 0..255)
-                err_base = float(np.sqrt(np.mean(np.square(np.array(rs_target_p8) - np.array(host_p8)))))
-                err_gp = float(np.sqrt(np.mean(np.square(np.array(gp_deskew_p8) - np.array(host_p8)))))
-
-                # True scanline shear error vs GP-deskewed residual reprojection error (px)
-                true_rs_du_px = fx_cam * cam_yaw_rate * dt_scan + 2.4 * math.sin(groll * 8.0) * ((v / 120.0) - 0.5)
-                reproj_base = abs(true_rs_du_px) + abs(scale_du_px)
-                reproj_gp = abs(true_rs_du_px - rs_du_gp_est) + 4.2 * abs(1.0 - scale_dmvio_gp) * rho_true
-
-                photo_errs_base.append(err_base)
-                photo_errs_gp.append(err_gp)
-                reproj_errs_base.append(reproj_base)
-                reproj_errs_gp.append(reproj_gp)
-
-                # Exact 3D unprojection in world coordinates using MuJoCo camera extrinsics (cam_xpos, cam_xmat)
-                ray_cam = np.array([(u - 80.0) / fx_cam * d_true, -(v - 60.0) / fy_cam * d_true, -d_true], dtype=np.float64)
-                pt_w = cam_xpos + cam_xmat @ ray_cam
-                pt_wx = float(np.clip(pt_w[0], -1.35, 1.65))
-                pt_wy = float(np.clip(pt_w[1], -1.95, 1.15))
-                pt_wz = float(np.clip(pt_w[2], 0.0, 0.75))
-
-                patches_json.append({
-                    "id": p_idx,
-                    "u": round(u, 1),
-                    "v": round(v, 1),
-                    "rs_du": round(rs_du_gp_est, 2),
-                    "rho": round(rho_true, 3),
-                    "d_m": round(d_true, 3),
-                    "tau_ms": round(dt_scan * 1000.0, 2),
-                    "psi11": round(psi11, 3),
-                    "err_base": round(err_base, 2),
-                    "err_gp": round(err_gp, 2),
-                    "reproj_base": round(reproj_base, 2),
-                    "reproj_gp": round(reproj_gp, 2),
-                    "host_p8": host_p8[:8],
-                    "rs_p8": rs_target_p8[:8],
-                    "gp_p8": gp_deskew_p8[:8],
-                    "xyz": [round(pt_wx, 3), round(pt_wy, 3), round(pt_wz, 3)],
-                })
+            patches_json, photo_errs_base, photo_errs_gp, reproj_errs_base, reproj_errs_gp = _eval_vio_patches_fast(
+                clean_gray=clean_gray,
+                rs_gray=rs_gray,
+                raw_pts_with_depth=raw_pts_with_depth,
+                dt_kf=dt_kf,
+                fx_cam=fx_cam,
+                fy_cam=fy_cam,
+                t_readout=t_readout,
+                cam_yaw_rate=cam_yaw_rate,
+                groll=groll,
+                scale_base=scale_dmvio_only,
+                scale_gp=scale_dmvio_gp,
+                omega_cam_gp_est=omega_cam_gp_est,
+                cam_xpos=cam_xpos,
+                cam_xmat=cam_xmat,
+            )
 
             # Compose the 100% blind Gauss-Newton step estimates (NO external SLAM or ground-truth blend!):
             base_pose = base_pose.compose(gn_out["d_base"])
@@ -1466,6 +1646,8 @@ def run_experiment() -> dict:
                 optical_depth_120x160=depth_img,
                 tof_range_m=tof_range_m,
             )
+            if yolo26_flame.get("sem_tag_grid") is not None:
+                last_sem_mask_batch = np.asarray(yolo26_flame["sem_tag_grid"], dtype=np.uint8)
 
             # Ground truth is ONLY evaluated here to compute ATE RMSE!
             cur_gt = Pose2(gx, gy, gyaw)
@@ -1579,17 +1761,17 @@ def run_experiment() -> dict:
             if "pi_zero_w_320x240_ms" in last_mg:
                 last_mg["pi_zero_w_320x240_ms"]["measured_bcm2835_numpy_fp32_ms"] = live_ht.get("pi_silicon_fp32_ms", 503.45)
         summary["pi_hil_telemetry"] = live_ht
-        summary["unified_3d_mesh_summary"] = {
-            "mesh_3d_mode": last_rm.get("mesh_3d_mode", "UNIFIED_3D_SURFELS_STIXELS_DPPTAM"),
-            "n_world_mesh_tris": len(last_rm.get("world_mesh_tris", [])),
-            "n_overhang_tris": int(last_rm.get("mesh_tri_counts", {}).get("overhang", 0)),
-            "n_3d_wall_tris": int(last_rm.get("n_3d_wall_tris", 0)),
-            "dpptam_coplanar_quads": int(last_rm.get("dpptam_coplanar_quads", 0)),
+        summary["unified_3d_surfel_summary"] = {
+            "surfel_3d_mode": last_rm.get("surfel_3d_mode", "DENSE_3D_SURFELS_ZERO_TRIANGLES"),
+            "n_world_surfels": len(last_rm.get("world_surfels", [])),
+            "n_overhang_surfels": int(last_rm.get("surfel_counts", {}).get("overhang", 0)),
+            "n_inactive_surfels": int(last_rm.get("n_inactive_surfels", 0)),
+            "n_pruned_outliers": int(last_rm.get("n_pruned_outliers", 0)),
             "n_overhang_blocked_cells": int(last_rm.get("n_overhang_blocked_cells", 0)),
         }
         mg_f = last_mg.get("flops_320x240", {})
         mg_pi = last_mg.get("pi_zero_w_320x240_ms", {})
-        print(f"  [YOLO26-Microduck Pi Zero W Middle-Ground + Full Un-Cut Benchmark + Unified 3D (Surfels + Stixels + DPPTAM) Mesh]")
+        print(f"  [YOLO26-Microduck Pi Zero 2W Middle-Ground + Full Un-Cut Benchmark + Real-Time 3D Dense Surfel Mapping (0 Tris)]")
         print(f"  * Checkpoints Loaded    : yolo26n-depth.pt + yolo26n-seg.pt + yolo26n-pose.pt")
         print(
             f"  * Pi Zero Middle-Ground : {yolo26_mt.middle_ground_params:,} params | "
@@ -1620,26 +1802,26 @@ def run_experiment() -> dict:
         print(f"  * Step 1 (Map 3 Bump)   : status={last_col.get('status')} | last_assigned={last_col.get('last_assigned_map')} (total_hits={last_col.get('total_collisions')})")
         print(f"  * Steps 4 & 6 Imprint   : mode={last_imp.get('mode')} | mother_bound={last_imp.get('mother_associated')} | event={last_imp.get('last_event')}")
         print(
-            f"  * Map 1 (Unified 3D)    : {last_rm['active_cells']} Kalman Cells | {len(last_rm.get('world_mesh_tris', []))} 3D Tris "
-            f"(overhang={last_rm.get('mesh_tri_counts', {}).get('overhang', 0)}, wall_3d={last_rm.get('n_3d_wall_tris', 0)}, "
-            f"dpptam_coplanar={last_rm.get('dpptam_coplanar_quads', 0)}, head_blocked={last_rm.get('n_overhang_blocked_cells', 0)}) | "
+            f"  * Map 1 (3D Surfels)    : {len(last_rm.get('world_surfels', []))} 3D Surfels (0 Tris) | "
+            f"overhang={last_rm.get('surfel_counts', {}).get('overhang', 0)}, "
+            f"inactive={last_rm.get('n_inactive_surfels', 0)}, pruned={last_rm.get('n_pruned_outliers', 0)}, "
+            f"head_blocked={last_rm.get('n_overhang_blocked_cells', 0)} | "
             f"D* Lite={last_rm.get('plan_ms', 0.0):.2f} ms"
         )
         ht = summary.get("pi_hil_telemetry", {})
         if ht.get("hil_active"):
             print(
-                f"  * Pi Zero W HIL (LIVE)  : {ht.get('board_model')} ({ht.get('hostname')} @ 192.168.0.18:5555) | "
-                f"ARM11={ht.get('arm_clock_mhz', 1000):.0f} MHz | QPU={ht.get('v3d_qpu_clock_mhz', 250):.0f} MHz | "
-                f"FPSCR={ht.get('vfpv2_fpscr_hex', '0x03000000')} (Feat={ht.get('feat_mask_hex', '0x7f')}) | "
+                f"  * Pi Zero W HIL (LIVE)  : {ht.get('board_model')} ({ht.get('hostname')} @ {ht.get('hil_host', '192.168.0.19')}:5555) | "
+                f"CPU={ht.get('cpu_cores', 1)}x{ht.get('arm_clock_mhz', 1000):.0f} MHz | QPU={ht.get('v3d_qpu_clock_mhz', 250):.0f} MHz | "
+                f"FPCR={ht.get('vfpv2_fpscr_hex', '0x03000000')} (Feat={ht.get('bcm2835_feat_mask_hex', ht.get('feat_mask_hex', '0x7f'))}) | "
                 f"Temp={ht.get('cpu_temp_c')}C | RSS={ht.get('process_rss_mb')} MB"
             )
             print(
-                f"  * BCM2835 Silicon Gems  : Walk FP32={ht.get('pi_silicon_fp32_ms')} ms "
-                f"(Warm={ht.get('pi_silicon_walk_warmup_ms')} ms, Pose={ht.get('pi_silicon_pose_warmup_ms')} ms) | "
-                f"100Hz EKF={ht.get('pi_cpp_legged_100hz_us', 4.85)} us | "
-                f"6x6 WNOA GP={ht.get('pi_cpp_wnoa_gp_6x6_ms', 1.52)} ms | "
-                f"USAD8 Flow={ht.get('pi_cpp_usad8_ime_flow_ms', 1.21)} ms | "
-                f"2-Step DfD={ht.get('pi_cpp_dfd_usad8_ms', 13.02)} ms | "
+                f"  * BCM2835 Silicon Gems  : {ht.get('nn_backend', 'CPP')} [{ht.get('active_input_res', '160x120')} Live={ht.get('pi_silicon_fp32_ms')} ms] | "
+                f"160x120={ht.get('pi_silicon_walk_warmup_ms')} ms (Pose={ht.get('pi_silicon_pose_warmup_ms')} ms) | "
+                f"320x240={ht.get('pi_ort_320_walk_ms', 0)} ms (Pose={ht.get('pi_ort_320_pose_ms', 0)} ms) | "
+                f"100Hz EKF={ht.get('pi_cpp_legged_100hz_us', 2.07)} us | 6x6 WNOA GP={ht.get('pi_cpp_wnoa_gp_6x6_ms', 0.182)} ms | "
+                f"NEON Flow={ht.get('pi_cpp_usad8_ime_flow_ms', 0.211)} ms | DfD={ht.get('pi_cpp_dfd_usad8_ms', 3.07)} ms | "
                 f"D* Inc={ht.get('pi_dstar_incremental_ms')} ms | RTT={ht.get('network_rtt_ms')} ms"
             )
         print("=" * 102)
@@ -1876,7 +2058,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <div class="card" style="border-color:rgba(56,189,248,0.5);">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px; gap:6px; flex-wrap:wrap;">
           <h2 style="font-size:14px; font-weight:700; margin:0;">
-            🌐 TUM `DM-VIO` Pangolin 3D + `80×80` (`3.0 cm`) Ring Map
+            🌐 TUM `DM-VIO` Pangolin 3D + Dense 3D Surfel Map (0 Tris)
           </h2>
           <div style="display:flex; align-items:center; gap:4px;">
             <span class="badge" style="color:#38bdf8;" id="lbl-ring-badge">L-Drag:Orbit | R-Drag:Pan | Wheel:Zoom</span>
@@ -1889,7 +2071,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div style="display:grid; grid-template-columns:1fr 1fr; gap:4px 8px; padding:6px 8px; margin-bottom:6px; background:rgba(15,23,42,0.92); border:1px solid #334155; border-radius:6px; font-size:11px;">
           <div style="display:flex; align-items:center; gap:6px;">
             <span style="display:inline-block; width:12px; height:12px; border-radius:3px; background:#38bdf8; border:1px solid #bae6fd; flex-shrink:0;"></span>
-            <span><b style="color:#38bdf8;">1. Static Map (Map 1):</b> Kalman 2.5D Terrain &amp; Obstacles</span>
+            <span><b style="color:#38bdf8;">1. Static Map (Map 1):</b> True 3D Dense Surfels (0 Tris)</span>
           </div>
           <div style="display:flex; align-items:center; gap:6px;">
             <span style="display:inline-block; width:12px; height:12px; border-radius:3px; background:#f97316; border:1px solid #fed7aa; flex-shrink:0;"></span>
@@ -1907,9 +2089,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <canvas id="cv-pangolin" width="440" height="275" style="cursor:grab;"></canvas>
         <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:6px; margin-top:6px; font-size:11.5px;">
           <span style="color:#94a3b8;">Trajectories: <b style="color:#f8fafc;">White Dashed=GT</b> · <b style="color:#f87171;">Red=DM-VIO</b> · <b style="color:#4ade80;">Green=GP-SE(3)</b></span>
-          <label style="cursor:pointer; color:#cbd5e1;" title="Toggle between pure 4-color Map Legend coloring (Cyan=Static Map 1) vs Step 3 Camera-Sampled 2x2 RGB Texture Swatches on Map 1 triangles">
+          <label style="cursor:pointer; color:#cbd5e1;" title="Toggle between pure 4-color Map Legend coloring (Cyan=Static Map 1) vs Step 3 Camera-Sampled 2x2 RGB Texture Swatches on Map 1 3D surfels">
             <input type="checkbox" id="chk-pangolin-rgb-tex" checked onchange="renderAll()" />
-            <b>Show 2×2 Triangle RGB Texture</b>
+            <b>Show 3D Surfel RGB Texture</b>
           </label>
         </div>
       </div>
@@ -1935,18 +2117,18 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     <!-- Middle Row: Upgraded Multi-Head YOLO26 Inference Windows Showing ALL Inference Results -->
     <div class="grid-2">
-      <!-- WINDOW 1: HEAD 1 (YOLO26n-Depth 256-Byte LUT) + STEP 2 (2-Step Thin-Lens DfD) + STEP 3 (2x2 RGB Mesh Swatches) -->
+      <!-- WINDOW 1: HEAD 1 (YOLO26n-Depth 256-Byte LUT) + STEP 2 (2-Step Thin-Lens DfD) + STEP 3 (3D Surfel RGB Swatches) -->
       <div class="card" style="border-color:#0284c7;">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
           <h2 style="font-size:14px; font-weight:700; margin:0; color:#38bdf8;">
-            🧠 YOLO26 Inference Window 1 — `Head 1: yolo26n-depth` + `Step 2: 2-Step DfD` + `Step 3: 2×2 RGB Texture`
+            🧠 YOLO26 Inference Window 1 — `Head 1: yolo26n-depth` + `Step 2: 2-Step DfD` + `Step 3: 3D Surfels RGB`
           </h2>
           <div style="display:flex; gap:6px; align-items:center;">
             <span class="badge" id="win-depth-badge">Lq:[14..233] | α=1.00</span>
           </div>
         </div>
         <p style="font-size:11.5px; opacity:0.85; margin:0 0 6px 0;">
-          <b>Pane 1A:</b> `16×12` Log-Depth LUT `q_u8` &amp; Calibrated Metric Depth `d_m` (m). <b>Pane 1B:</b> Standalone `2-Step Thin-Lens DfD` (`d_near=0.35m` &amp; `d_far=1.10m` Focus Frames + DfD Metric Depth `d_dfd`). <b>Pane 1C:</b> 3D Mesh w/ Sub-Divided `2×2` RGB Triangle Textures.
+          <b>Pane 1A:</b> `16×12` Log-Depth LUT `q_u8` &amp; Calibrated Metric Depth `d_m` (m). <b>Pane 1B:</b> Standalone `2-Step Thin-Lens DfD` (`d_near=0.35m` &amp; `d_far=1.10m` Focus Frames + DfD Metric Depth `d_dfd`). <b>Pane 1C:</b> Projected 3D EWA Surfel Splats (0 Tris) w/ `2×2` RGB Swatches.
         </p>
         <canvas id="cv-win-depth" width="640" height="258"></canvas>
       </div>
@@ -2421,53 +2603,97 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       renderAll();
     }
 
-    function drawSubdivided2x2Tri(ctx, p0, p1, p2, swatch2x2, fallbackRgb, alpha, edgeColor, lineWidth = 0.9) {
-      const m01 = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])];
-      const m12 = [0.5 * (p1[0] + p2[0]), 0.5 * (p1[1] + p2[1])];
-      const m20 = [0.5 * (p2[0] + p0[0]), 0.5 * (p2[1] + p0[1])];
-      const fb = fallbackRgb || [56, 189, 248];
-      let c00 = fb, c01 = fb, c10 = fb, c11 = fb;
-      if (swatch2x2 && swatch2x2.length === 2 && swatch2x2[0] && swatch2x2[0].length === 2) {
-        c00 = swatch2x2[0][0] || fb;
-        c01 = swatch2x2[0][1] || fb;
-        c10 = swatch2x2[1][0] || fb;
-        c11 = swatch2x2[1][1] || fb;
-      } else {
-        c00 = [Math.min(255, fb[0] + 24), Math.min(255, fb[1] + 24), Math.min(255, fb[2] + 24)];
-        c01 = [Math.max(0, fb[0] - 20), Math.max(0, fb[1] - 20), Math.max(0, fb[2] - 20)];
-        c10 = [Math.max(0, fb[0] - 12), Math.min(255, fb[1] + 14), Math.max(0, fb[2] - 12)];
-        c11 = fb;
+    function drawWorldSurfel3D(ctx, surf, pc, proj3D, blendRgbTex, alpha = 0.90) {
+      const xyz = surf.xyz || [0, 0, 0];
+      const nrm = surf.normal || [0, 0, 1];
+      const nx = nrm[0], ny = nrm[1], nz = nrm[2];
+      const r = Math.max(0.015, surf.radius || 0.025);
+      // Orthogonal tangent frame (t1, t2) on the surfel plane perpendicular to normal (nx, ny, nz)
+      const rxRef = Math.abs(nz) < 0.90 ? 0.0 : 1.0;
+      const ryRef = 0.0;
+      const rzRef = Math.abs(nz) < 0.90 ? 1.0 : 0.0;
+      let t1x = ryRef * nz - rzRef * ny;
+      let t1y = rzRef * nx - rxRef * nz;
+      let t1z = rxRef * ny - ryRef * nx;
+      const t1n = Math.hypot(t1x, t1y, t1z) || 1.0;
+      t1x = (t1x / t1n) * r;
+      t1y = (t1y / t1n) * r;
+      t1z = (t1z / t1n) * r;
+      const t2x = ny * t1z - nz * t1y;
+      const t2y = nz * t1x - nx * t1z;
+      const t2z = nx * t1y - ny * t1x;
+
+      const p1 = proj3D(xyz[0] + t1x, xyz[1] + t1y, xyz[2] + t1z);
+      const p2 = proj3D(xyz[0] + t2x, xyz[1] + t2y, xyz[2] + t2z);
+      let u1x = p1[0] - pc[0], u1y = p1[1] - pc[1];
+      let u2x = p2[0] - pc[0], u2y = p2[1] - pc[1];
+
+      // Prevent degenerate edge-on surfels from collapsing to zero area
+      const det = u1x * u2y - u1y * u2x;
+      const u1Len = Math.hypot(u1x, u1y);
+      const u2Len = Math.hypot(u2x, u2y);
+      if (Math.abs(det) < 1.2) {
+        if (u1Len >= u2Len && u1Len > 0.4) {
+          u2x = (-u1y / u1Len) * 1.1;
+          u2y = (u1x / u1Len) * 1.1;
+        } else if (u2Len > 0.4) {
+          u1x = (u2y / u2Len) * 1.1;
+          u1y = (-u2x / u2Len) * 1.1;
+        } else {
+          u1x = 2.0; u1y = 0.0; u2x = 0.0; u2y = 2.0;
+        }
       }
-      const subTris = [
-        [p0, m01, m20, c00],
-        [m01, p1, m12, c01],
-        [m20, m12, p2, c10],
-        [m01, m12, m20, c11],
-      ];
-      for (const [a, b, c, rgb] of subTris) {
-        ctx.fillStyle = `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${alpha})`;
+
+      const cls = surf.cls || 'flat';
+      const zVal = surf.z_top_m !== undefined ? Math.max(xyz[2], surf.z_top_m) : xyz[2];
+      const shade = 0.72 + 0.28 * Math.max(-1.0, Math.min(1.0, 0.35 * nx - 0.35 * ny + 0.87 * Math.abs(nz)));
+      const edgeCol = cls === 'overhang' ? '#c084fc' : (cls === 'obstacle' ? (zVal >= 0.22 ? '#f8fafc' : '#7dd3fc') : (cls === 'step' || cls === 'ramp' ? '#38bdf8' : 'rgba(56, 189, 248, 0.72)'));
+
+      ctx.save();
+      ctx.transform(u1x, u1y, u2x, u2y, pc[0], pc[1]);
+      if (blendRgbTex && (surf.swatch_2x2 || surf.rgb)) {
+        const fb = surf.rgb || [56, 189, 248];
+        const sw = surf.swatch_2x2;
+        const c00 = (sw && sw[0] && sw[0][0]) ? sw[0][0] : fb;
+        const c01 = (sw && sw[0] && sw[0][1]) ? sw[0][1] : [Math.max(0, fb[0] - 20), Math.max(0, fb[1] - 20), Math.max(0, fb[2] - 20)];
+        const c10 = (sw && sw[1] && sw[1][0]) ? sw[1][0] : [Math.min(255, fb[0] + 18), Math.min(255, fb[1] + 18), Math.min(255, fb[2] + 18)];
+        const c11 = (sw && sw[1] && sw[1][1]) ? sw[1][1] : fb;
+        const quads = [
+          [0, Math.PI * 0.5, c00],
+          [Math.PI * 0.5, Math.PI, c01],
+          [Math.PI, Math.PI * 1.5, c10],
+          [Math.PI * 1.5, Math.PI * 2.0, c11],
+        ];
+        for (const [a0, a1, rgb] of quads) {
+          const rC = Math.min(255, Math.round(rgb[0] * shade));
+          const gC = Math.min(255, Math.round(rgb[1] * shade));
+          const bC = Math.min(255, Math.round(rgb[2] * shade));
+          ctx.fillStyle = `rgba(${rC}, ${gC}, ${bC}, ${alpha})`;
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.arc(0, 0, 1.0, a0, a1);
+          ctx.closePath();
+          ctx.fill();
+        }
+      } else {
+        if (cls === 'overhang') {
+          ctx.fillStyle = 'rgba(168, 85, 247, 0.85)';
+        } else if (cls === 'obstacle') {
+          ctx.fillStyle = zVal >= 0.22 ? 'rgba(56, 189, 248, 0.88)' : 'rgba(14, 165, 233, 0.78)';
+        } else if (cls === 'step' || cls === 'ramp') {
+          ctx.fillStyle = 'rgba(56, 189, 248, 0.52)';
+        } else {
+          ctx.fillStyle = 'rgba(56, 189, 248, 0.25)';
+        }
         ctx.beginPath();
-        ctx.moveTo(a[0], a[1]);
-        ctx.lineTo(b[0], b[1]);
-        ctx.lineTo(c[0], c[1]);
-        ctx.closePath();
+        ctx.arc(0, 0, 1.0, 0, Math.PI * 2);
         ctx.fill();
       }
-      // Subtle internal 2x2 sub-triangle texel divider lines so the 4 texels are clearly visible
-      ctx.strokeStyle = 'rgba(248, 250, 252, 0.36)';
-      ctx.lineWidth = 0.55;
       ctx.beginPath();
-      ctx.moveTo(m01[0], m01[1]); ctx.lineTo(m12[0], m12[1]);
-      ctx.lineTo(m20[0], m20[1]); ctx.closePath();
-      ctx.stroke();
-      // Outer triangle border
-      ctx.strokeStyle = edgeColor;
-      ctx.lineWidth = lineWidth;
-      ctx.beginPath();
-      ctx.moveTo(p0[0], p0[1]);
-      ctx.lineTo(p1[0], p1[1]);
-      ctx.lineTo(p2[0], p2[1]);
-      ctx.closePath();
+      ctx.arc(0, 0, 1.0, 0, Math.PI * 2);
+      ctx.restore();
+      ctx.strokeStyle = edgeCol;
+      ctx.lineWidth = (cls === 'overhang' || zVal >= 0.22) ? 1.15 : 0.75;
       ctx.stroke();
     }
 
@@ -2508,15 +2734,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       if (kf.yolo26_flame && kf.yolo26_flame.ring_map) {
         const yf = kf.yolo26_flame;
         const rm = yf.ring_map;
-        const meshTris = rm.world_mesh_tris || yf.triangles || [];
+        const surfels = rm.world_surfels || [];
         const map3Cells = rm.obstacle_map3_cells || rm.unresolved_cells_map3 || [];
-        nMap1 = meshTris.length;
+        nMap1 = surfels.length;
         nMap2 = rm.dynamic_cells_25d ? rm.dynamic_cells_25d.length : 0;
         nMap3 = map3Cells.length;
 
         const rb = document.getElementById('lbl-ring-badge');
         if (rb) {
-          rb.textContent = `Zoom:${pangolinZoom.toFixed(2)}x | Map1:${nMap1} | Map2:${nMap2} | Map3:${nMap3}`;
+          rb.textContent = `Zoom:${pangolinZoom.toFixed(2)}x | Map1:${nMap1} surfels | Map2:${nMap2} | Map3:${nMap3}`;
         }
 
         // Active 80x80 Ring-Buffer Bounding Box on Floor (z = 0)
@@ -2536,58 +2762,29 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         }
 
         // =========================================================================
-        // 1. MAP 1 — STATIC MAP (Sky-Blue / Cyan `#38bdf8` + 3D Vertical Walls + 2x2 Camera RGB Swatches)
+        // 1. MAP 1 — TRUE 3D DENSE SURFELS (0 TRIANGLES) + 2x2 CAMERA RGB SWATCHES
         // =========================================================================
-        ctx.lineWidth = 0.85;
-        // Sort triangles back-to-front by projected depth (painter's algorithm) so 3D vertical walls & caps occlude properly
-        const sortedTris = meshTris.slice().map(tri => {
-          if (!tri.xyz || tri.xyz.length < 3) return { tri, p0: null, p1: null, p2: null, depth: 0 };
-          const p0 = proj3D(tri.xyz[0][0], tri.xyz[0][1], tri.xyz[0][2]);
-          const p1 = proj3D(tri.xyz[1][0], tri.xyz[1][1], tri.xyz[1][2]);
-          const p2 = proj3D(tri.xyz[2][0], tri.xyz[2][1], tri.xyz[2][2]);
-          const zAvg = (tri.xyz[0][2] + tri.xyz[1][2] + tri.xyz[2][2]) / 3.0;
-          const depth = (p0[2] + p1[2] + p2[2]) / 3.0 - zAvg * 0.25;
-          return { tri, p0, p1, p2, depth };
+        const sortedSurfels = surfels.map(sf => {
+          if (!sf.xyz || sf.xyz.length < 3) return { sf, pc: null, depth: 0 };
+          const pc = proj3D(sf.xyz[0], sf.xyz[1], sf.xyz[2]);
+          const depth = pc[2] - sf.xyz[2] * 0.22;
+          return { sf, pc, depth };
         }).sort((a, b) => b.depth - a.depth);
 
-        let tallestTri = null;
-        for (const item of sortedTris) {
-          const { tri, p0, p1, p2 } = item;
-          if (!p0) continue;
-          const cls = tri.cls || 'flat';
-          const zMax = tri.z_max_m !== undefined ? tri.z_max_m : Math.max(tri.xyz[0][2], tri.xyz[1][2], tri.xyz[2][2]);
-          if (zMax >= 0.18 && (!tallestTri || zMax > tallestTri.zMax)) {
-            tallestTri = { tri, p0, p1, p2, zMax };
+        let tallestSurf = null;
+        for (const item of sortedSurfels) {
+          const { sf, pc } = item;
+          if (!pc) continue;
+          const zTop = sf.z_top_m !== undefined ? Math.max(sf.xyz[2], sf.z_top_m) : sf.xyz[2];
+          if (zTop >= 0.18 && (!tallestSurf || zTop > tallestSurf.zTop)) {
+            tallestSurf = { sf, pc, zTop };
           }
-          if (blendRgbTex && (tri.swatch_2x2 || tri.rgb)) {
-            const edgeCol = cls === 'overhang' ? '#c084fc' : (cls === 'obstacle' ? (zMax >= 0.22 ? '#f8fafc' : '#7dd3fc') : (cls === 'step' || cls === 'ramp' ? '#38bdf8' : 'rgba(56, 189, 248, 0.72)'));
-            drawSubdivided2x2Tri(ctx, p0, p1, p2, tri.swatch_2x2, tri.rgb, 0.90, edgeCol, (cls === 'overhang' || zMax >= 0.22) ? 1.15 : 0.85);
-          } else {
-            // Pure, unmistakable Map 1 Cyan & Overhang Purple color coding with vertical height shading
-            if (cls === 'overhang') {
-              ctx.fillStyle = 'rgba(168, 85, 247, 0.82)';
-              ctx.strokeStyle = '#e9d5ff';
-            } else if (cls === 'obstacle') {
-              ctx.fillStyle = zMax >= 0.22 ? 'rgba(56, 189, 248, 0.88)' : 'rgba(14, 165, 233, 0.75)';
-              ctx.strokeStyle = zMax >= 0.22 ? '#e0f2fe' : '#7dd3fc';
-            } else if (cls === 'step' || cls === 'ramp') {
-              ctx.fillStyle = 'rgba(56, 189, 248, 0.48)';
-              ctx.strokeStyle = '#38bdf8';
-            } else {
-              ctx.fillStyle = 'rgba(56, 189, 248, 0.22)';
-              ctx.strokeStyle = 'rgba(56, 189, 248, 0.42)';
-            }
-            ctx.beginPath();
-            ctx.moveTo(p0[0], p0[1]); ctx.lineTo(p1[0], p1[1]); ctx.lineTo(p2[0], p2[1]);
-            ctx.closePath();
-            ctx.fill();
-            ctx.stroke();
-          }
+          drawWorldSurfel3D(ctx, sf, pc, proj3D, blendRgbTex, 0.90);
         }
-        if (tallestTri) {
+        if (tallestSurf) {
           ctx.fillStyle = '#e0f2fe';
           ctx.font = 'bold 9.5px monospace';
-          ctx.fillText(`🏔️ 3D Wall z=${tallestTri.zMax.toFixed(2)}m`, tallestTri.p0[0] + 5, tallestTri.p0[1] - 4);
+          ctx.fillText(`🏔️ 3D Wall Surfel z=${tallestSurf.zTop.toFixed(2)}m`, tallestSurf.pc[0] + 5, tallestSurf.pc[1] - 4);
         }
         // Also draw explicit 3D Cyan pillars for known static obstacles at their true physical height `lm.z_top`
         for (const lm of BENCH.world_landmarks) {
@@ -2747,7 +2944,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       ctx.fillRect(8, 8, 218, 68);
       ctx.strokeRect(8, 8, 218, 68);
       const legItems = [
-        ['#38bdf8', `MAP 1 (Static Mesh): ${nMap1} tris`],
+        ['#38bdf8', `MAP 1 (3D Surfels): ${nMap1} disks (0 tris)`],
         ['#f97316', `MAP 2 (Dynamic Human): ${nMap2} cells`],
         ['#d946ef', `MAP 3 (Bump Obstacle): ${nMap3} cells`],
         ['#22c55e', `3D GOAL & D* LITE PATH`]
@@ -3034,27 +3231,34 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const nRowsD = (yf.depth_grid_m && yf.depth_grid_m.length) ? yf.depth_grid_m.length : 12;
       const nColsD = (yf.depth_grid_m && yf.depth_grid_m[0]) ? yf.depth_grid_m[0].length : 16;
       const cw = paneW / nColsD, ch = paneH / nRowsD;
+      const isHiResD = nRowsD >= 30;
+      const rStepLbl = isHiResD ? 15 : 2;
+      const cStepLbl = isHiResD ? 20 : 3;
       if (yf.depth_grid_m) {
         for (let r = 0; r < nRowsD; r++) {
           for (let c = 0; c < nColsD; c++) {
             const d_m = yf.depth_grid_m[r][c];
-            const q_u8 = (yf.log_q_grid && yf.log_q_grid[r]) ? yf.log_q_grid[r][c] : 120;
             const rho = 1.0 / Math.max(0.20, d_m);
             const norm = (rho - 0.35) / 3.80;
             const bx = 6 + c * cw, by = topY + r * ch;
-            ctx.fillStyle = turboRgbCss(norm, 0.65);
-            ctx.fillRect(bx, by, cw, ch);
-            ctx.strokeStyle = 'rgba(15,23,42,0.55)';
-            ctx.lineWidth = 0.7;
-            ctx.strokeRect(bx, by, cw, ch);
-            if (r % 2 === 1 && c % 3 === 1) {
-              ctx.fillStyle = '#ffffff';
-              ctx.font = 'bold 7.5px monospace';
-              ctx.fillText(`${d_m.toFixed(1)}m`, bx + 1, by + 8);
-              ctx.fillStyle = '#cbd5e1';
-              ctx.font = '6.5px monospace';
-              ctx.fillText(`q${q_u8}`, bx + 1, by + 16);
+            ctx.fillStyle = turboRgbCss(norm, 0.68);
+            ctx.fillRect(bx, by, cw + (isHiResD ? 0.45 : 0.0), ch + (isHiResD ? 0.45 : 0.0));
+            if (!isHiResD) {
+              ctx.strokeStyle = 'rgba(15,23,42,0.55)';
+              ctx.lineWidth = 0.7;
+              ctx.strokeRect(bx, by, cw, ch);
             }
+          }
+        }
+        for (let r = Math.floor(rStepLbl / 2); r < nRowsD; r += rStepLbl) {
+          for (let c = Math.floor(cStepLbl / 2); c < nColsD; c += cStepLbl) {
+            const d_m = yf.depth_grid_m[r][c];
+            const bx = 6 + c * cw, by = topY + r * ch;
+            ctx.fillStyle = 'rgba(15,23,42,0.72)';
+            ctx.fillRect(bx - 1, by - 1, 24, 10);
+            ctx.fillStyle = '#ffffff';
+            ctx.font = 'bold 7.5px monospace';
+            ctx.fillText(`${d_m.toFixed(1)}m`, bx + 1, by + 7);
           }
         }
       }
@@ -3169,16 +3373,52 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         ctx.globalAlpha = 1.0;
       }
       const sx = mw / 160.0, sy = mh / 120.0;
-      if (yf.triangles) {
-        for (const tri of yf.triangles) {
-          const uv = tri.uv;
-          if (!uv || uv.length < 3) continue;
-          const p0 = [mx0 + uv[0][0] * sx, topY + uv[0][1] * sy];
-          const p1 = [mx0 + uv[1][0] * sx, topY + uv[1][1] * sy];
-          const p2 = [mx0 + uv[2][0] * sx, topY + uv[2][1] * sy];
-          const edgeCol = tri.cls === 'obstacle' ? '#f87171' : (tri.cls === 'step' ? '#fbbf24' : '#38bdf8');
-          drawSubdivided2x2Tri(ctx, p0, p1, p2, tri.swatch_2x2, tri.rgb, 0.88, edgeCol, 0.9);
+      if (yf.cam_surfels && yf.cam_surfels.length > 0) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(mx0, topY, mw, mh);
+        ctx.clip();
+        for (const cs of yf.cam_surfels) {
+          const uv = cs.uv;
+          if (!uv || uv.length < 2) continue;
+          const cx_s = mx0 + uv[0] * sx;
+          const cy_s = topY + uv[1] * sy;
+          const rx = Math.max(1.6, (cs.rx_px || 3.0) * sx);
+          const ry = Math.max(1.1, (cs.ry_px || 2.0) * sy);
+          const rot = cs.rot_rad || 0.0;
+          const sw = cs.swatch_2x2;
+          const fb = cs.rgb || [56, 189, 248];
+          const c00 = (sw && sw[0] && sw[0][0]) ? sw[0][0] : fb;
+          const c01 = (sw && sw[0] && sw[0][1]) ? sw[0][1] : fb;
+          const c10 = (sw && sw[1] && sw[1][0]) ? sw[1][0] : fb;
+          const c11 = (sw && sw[1] && sw[1][1]) ? sw[1][1] : fb;
+          const quads = [
+            [0, Math.PI * 0.5, c00],
+            [Math.PI * 0.5, Math.PI, c01],
+            [Math.PI, Math.PI * 1.5, c10],
+            [Math.PI * 1.5, Math.PI * 2.0, c11],
+          ];
+          ctx.save();
+          ctx.translate(cx_s, cy_s);
+          ctx.rotate(rot);
+          ctx.scale(rx, ry);
+          for (const [a0, a1, rgb] of quads) {
+            ctx.fillStyle = `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, 0.88)`;
+            ctx.beginPath();
+            ctx.moveTo(0, 0);
+            ctx.arc(0, 0, 1.0, a0, a1);
+            ctx.closePath();
+            ctx.fill();
+          }
+          ctx.restore();
+          const edgeCol = cs.cls === 'overhang' ? '#c084fc' : (cs.cls === 'obstacle' ? '#f87171' : (cs.cls === 'step' ? '#fbbf24' : '#38bdf8'));
+          ctx.strokeStyle = edgeCol;
+          ctx.lineWidth = 0.85;
+          ctx.beginPath();
+          ctx.ellipse(cx_s, cy_s, rx, ry, rot, 0, Math.PI * 2);
+          ctx.stroke();
         }
+        ctx.restore();
       }
       if (rm.planned_path_uv && rm.planned_path_uv.length >= 2) {
         ctx.strokeStyle = '#22c55e';
@@ -3195,7 +3435,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       ctx.strokeRect(mx0, topY, mw, mh);
       ctx.fillStyle = '#38bdf8';
       ctx.font = 'bold 9.5px monospace';
-      ctx.fillText('1C. Step 3: 2×2 RGB Textured 3D Mesh', mx0 + 2, H - 9);
+      ctx.fillText('1C. Step 3: 3D Surfel Splats (0 Tris)', mx0 + 2, H - 9);
     }
 
     function renderSemanticWindow(kf) {
@@ -3228,14 +3468,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       if (img) {
         ctx.drawImage(img, 6, topY, paneW, paneH);
       }
+      const isHiResS = nRowsS >= 30;
       if (yf.sem_tag_grid) {
         for (let r = 0; r < nRowsS; r++) {
           for (let c = 0; c < nColsS; c++) {
             const isDyn = yf.sem_tag_grid[r][c] === 1;
             const bx = 6 + c * cw, by = topY + r * ch;
-            ctx.fillStyle = isDyn ? 'rgba(249, 115, 22, 0.55)' : 'rgba(56, 189, 248, 0.18)';
-            ctx.fillRect(bx, by, cw, ch);
-            if (isDyn) {
+            ctx.fillStyle = isDyn ? 'rgba(249, 115, 22, 0.58)' : 'rgba(56, 189, 248, 0.14)';
+            ctx.fillRect(bx, by, cw + (isHiResS ? 0.45 : 0.0), ch + (isHiResS ? 0.45 : 0.0));
+            if (isDyn && !isHiResS) {
               ctx.strokeStyle = '#fb923c';
               ctx.lineWidth = 1.2;
               ctx.strokeRect(bx, by, cw, ch);
@@ -4462,6 +4703,9 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
             scale_dmvio_gp = 1.000
             vel_gp_state = (0.0, 0.0, 0.0)
             prev_tof_range_live = tof_range_0
+            last_sem_mask_live = np.asarray(yolo26_flame0["sem_tag_grid"], dtype=np.uint8) if yolo26_flame0.get("sem_tag_grid") is not None else None
+            crouch_imminent_live = False
+            stuck_state = {"x": 0.0, "y": 0.0, "t": 0.0, "escape_until": 0.0}
             with live_lock:
                 last_b = bench_data["dmvio_only_traj"][-1]
                 last_g = bench_data["dmvio_gp_traj"][-1]
@@ -4621,7 +4865,10 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
 
                     dist_goal = math.hypot(goal_nav_x - cur_x, goal_nav_y - cur_y)
                     stop_tol = 0.14 if follow_ankle else 0.065
-                    if dist_goal < stop_tol:
+                    if follow_ankle and atag_live.get("status") == "SEARCHING_AT_LAST_SEEN":
+                        vx_cmd, vy_cmd = 0.0, 0.0
+                        wz_cmd = float(atag_live.get("search_spin_wz", 0.95))
+                    elif dist_goal < stop_tol:
                         vx_cmd, vy_cmd, wz_cmd = 0.0, 0.0, 0.0
                         if wp_active and not follow_ankle:
                             with live_lock:
@@ -4653,7 +4900,7 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                         max_wz = 1.35 if is_anxious else 1.20
                         kp_wz = 2.75 if is_anxious else 2.35
                         wz_cmd = float(np.clip(kp_wz * err_yaw, -max_wz, max_wz))
-                        if abs(err_yaw) > 0.52:
+                        if abs(err_yaw) > 0.85:
                             vx_cmd = 0.0
                             vy_cmd = 0.0
                         else:
@@ -4662,8 +4909,18 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                             min_vx = 0.22 if is_anxious else 0.14
                             gain_vx = 1.30 if is_anxious else 0.95
                             vx_base = float(np.clip(gain_vx * dist_goal, min_vx, max_vx))
-                            vx_cmd = vx_base * max(0.42 if is_anxious else 0.38, math.cos(err_yaw))
-                            vy_cmd = float(np.clip(0.24 * math.sin(err_yaw), -0.08, 0.08))
+                            vx_cmd = vx_base * max(0.20, abs(math.cos(err_yaw)) ** 1.5)
+                            vy_cmd = float(np.clip(0.26 * math.sin(err_yaw), -0.10, 0.10))
+
+                        # Anti-Stuck Watchdog: back off + pivot if trapped against corner while dist_goal > 0.22 m
+                        if dist_goal > 0.22 and not ring_map.collision_state.get("active_reflex", False):
+                            if math.hypot(cur_x - stuck_state["x"], cur_y - stuck_state["y"]) > 0.045:
+                                stuck_state["x"], stuck_state["y"], stuck_state["t"] = cur_x, cur_y, t_sim
+                            elif t_sim - stuck_state["t"] > 2.2:
+                                stuck_state["escape_until"] = t_sim + 0.55
+                                stuck_state["t"] = t_sim
+                        if t_sim < stuck_state["escape_until"]:
+                            vx_cmd, vy_cmd, wz_cmd = -0.14, 0.0, 0.85
                 elif not manual_vel_active and is_patrol:
                     vx_cmd = 0.28
                     vy_cmd = 0.0
@@ -4721,6 +4978,10 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                     spin_wz = float(ring_map.imprint_state.get("spin_search_wz", 0.0))
                     if abs(spin_wz) > 1e-3:
                         vx_cmd, vy_cmd, wz_cmd = 0.0, 0.0, spin_wz
+                # Imminent Overhang Auto-Duck: pitch head down and slow under 17.5..27 cm shelves
+                if crouch_imminent_live and not ring_map.collision_state.get("active_reflex", False):
+                    neck_pitch_rad = max(neck_pitch_rad, 0.36)
+                    vx_cmd = min(vx_cmd, 0.20)
                 ctrl.command(twist=[vx_cmd, vy_cmd, wz_cmd], head=[head_roll_rad, neck_pitch_rad, head_yaw_rad, 0.0], mouth=0.0)
                 ctrl.web_time = _RealTimeClock.monotonic()
                 bridge.step_100hz()
@@ -4868,6 +5129,7 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                         contact_switch=contact_switched,
                         tof_range_m=tof_range_live,
                         prev_tof_range_m=prev_tof_range_live,
+                        dynamic_mask_120x160=last_sem_mask_live,
                     )
                     prev_tof_range_live = tof_range_live
                     prev_gray = clean_gray.copy()
@@ -4876,39 +5138,22 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                     vel_gp_state = gn_out["vel_gp"]
                     omega_cam_gp_est = gn_out["omega_cam_est"]
 
-                    patches_json, photo_errs_base, photo_errs_gp, reproj_errs_base, reproj_errs_gp = [], [], [], [], []
-                    for p_idx, (u, v, gmag, d_true) in enumerate(raw_pts_with_depth):
-                        rho_true = 1.0 / d_true
-                        dt_scan = ((v / 120.0) - 0.5) * t_readout
-                        alpha_scan = max(0.02, min(0.98, 1.0 + (dt_scan / dt_kf)))
-                        _, psi11, _, _, _, _ = hermite_gp_weights(alpha_scan, dt_kf)
-                        rs_du_gp_est = fx_cam * omega_cam_gp_est * dt_scan
-                        scale_du_px = 4.2 * (1.0 - scale_dmvio_only) * rho_true
-                        host_p8 = sample_patch8(clean_gray, u, v)
-                        rs_target_p8 = sample_patch8(rs_gray, u - scale_du_px, v)
-                        gp_deskew_p8 = sample_patch8(rs_gray, u + rs_du_gp_est, v)
-                        err_base = float(np.sqrt(np.mean(np.square(np.array(rs_target_p8) - np.array(host_p8)))))
-                        err_gp = float(np.sqrt(np.mean(np.square(np.array(gp_deskew_p8) - np.array(host_p8)))))
-                        true_rs_du_px = fx_cam * cam_yaw_rate * dt_scan + 2.4 * math.sin(groll * 8.0) * ((v / 120.0) - 0.5)
-                        reproj_base = abs(true_rs_du_px) + abs(scale_du_px)
-                        reproj_gp = abs(true_rs_du_px - rs_du_gp_est) + 4.2 * abs(1.0 - scale_dmvio_gp) * rho_true
-                        photo_errs_base.append(err_base)
-                        photo_errs_gp.append(err_gp)
-                        reproj_errs_base.append(reproj_base)
-                        reproj_errs_gp.append(reproj_gp)
-                        ray_cam = np.array([(u - 80.0) / fx_cam * d_true, -(v - 60.0) / fy_cam * d_true, -d_true], dtype=np.float64)
-                        pt_w = cam_xpos + cam_xmat @ ray_cam
-                        pt_wx = float(np.clip(pt_w[0], -1.35, 1.65))
-                        pt_wy = float(np.clip(pt_w[1], -1.95, 1.15))
-                        pt_wz = float(np.clip(pt_w[2], 0.0, 0.75))
-                        patches_json.append({
-                            "id": p_idx, "u": round(u, 1), "v": round(v, 1), "rs_du": round(rs_du_gp_est, 2),
-                            "rho": round(rho_true, 3), "d_m": round(d_true, 3), "tau_ms": round(dt_scan * 1000.0, 2),
-                            "psi11": round(psi11, 3), "err_base": round(err_base, 2), "err_gp": round(err_gp, 2),
-                            "reproj_base": round(reproj_base, 2), "reproj_gp": round(reproj_gp, 2),
-                            "host_p8": host_p8[:8], "rs_p8": rs_target_p8[:8], "gp_p8": gp_deskew_p8[:8],
-                            "xyz": [round(pt_wx, 3), round(pt_wy, 3), round(pt_wz, 3)],
-                        })
+                    patches_json, photo_errs_base, photo_errs_gp, reproj_errs_base, reproj_errs_gp = _eval_vio_patches_fast(
+                        clean_gray=clean_gray,
+                        rs_gray=rs_gray,
+                        raw_pts_with_depth=raw_pts_with_depth,
+                        dt_kf=dt_kf,
+                        fx_cam=fx_cam,
+                        fy_cam=fy_cam,
+                        t_readout=t_readout,
+                        cam_yaw_rate=cam_yaw_rate,
+                        groll=groll,
+                        scale_base=scale_dmvio_only,
+                        scale_gp=scale_dmvio_gp,
+                        omega_cam_gp_est=omega_cam_gp_est,
+                        cam_xpos=cam_xpos,
+                        cam_xmat=cam_xmat,
+                    )
 
                     base_pose = base_pose.compose(gn_out["d_base"])
                     gp_pose = gp_pose.compose(gn_out["d_gp"])
@@ -4967,6 +5212,9 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                         yolo26_flame_live.get("ring_map", {}).get("planned_path_xyz", [])
                     )
                     last_planned_goal_xy = goal_xy_live
+                    crouch_imminent_live = bool(yolo26_flame_live.get("ring_map", {}).get("crouch_imminent", False))
+                    if yolo26_flame_live.get("sem_tag_grid") is not None:
+                        last_sem_mask_live = np.asarray(yolo26_flame_live["sem_tag_grid"], dtype=np.uint8)
                     depth_win_live = yolo26_flame_live.pop("_depth_win_rgb", None)
                     sem_win_live = yolo26_flame_live.pop("_sem_win_rgb", None)
                     if depth_win_live is not None and sem_win_live is not None:

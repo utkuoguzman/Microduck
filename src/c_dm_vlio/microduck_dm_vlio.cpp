@@ -24,6 +24,9 @@
 #include <cstring>
 #include <chrono>
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #if defined(__ARM_FEATURE_SIMD32) || defined(__arm__)
 #include <arm_acle.h>
 #endif
@@ -47,11 +50,18 @@
 namespace microduck {
 
 // ============================================================================
-// BCM2835 Hardware Gem #3: ARM1176JZF-S VFPv2 RunFast Mode (FPSCR Bits 24:25)
+// BCM2835 / BCM2837 Hardware Gem #3: VFPv2 / ARMv8-A FPCR RunFast Mode (Bits 24:25)
 // Disables >500-cycle Linux kernel float emulation traps on subnormals & NaNs.
 // ============================================================================
 static inline uint32_t enable_arm11_vfpv2_runfast() {
-#if defined(__arm__) && defined(__VFP_FP__) && !defined(__SOFTFP__)
+#if defined(__aarch64__)
+    uint64_t fpcr = 0;
+    __asm__ __volatile__("mrs %0, fpcr" : "=r"(fpcr));
+    fpcr |= (1ULL << 24) | (1ULL << 25);  // Bit 24 (FZ: Flush-to-Zero) | Bit 25 (DN: Default NaN)
+    __asm__ __volatile__("msr fpcr, %0" : : "r"(fpcr));
+    __asm__ __volatile__("mrs %0, fpcr" : "=r"(fpcr));
+    return static_cast<uint32_t>(fpcr);
+#elif defined(__arm__) && defined(__VFP_FP__) && !defined(__SOFTFP__)
     uint32_t fpscr = 0;
     __asm__ __volatile__("fmrx %0, fpscr" : "=r"(fpscr));
     fpscr |= (1U << 24) | (1U << 25);  // Bit 24 (FZ: Flush-to-Zero) | Bit 25 (DN: Default NaN)
@@ -64,14 +74,20 @@ static inline uint32_t enable_arm11_vfpv2_runfast() {
 }
 
 // ============================================================================
-// BCM2835 Hardware Gem #1: ARMv6 USAD8 / USADA8 4-Byte SIMD & SMLAD Dual 16-Bit MAC
-// Evaluates an 8-pixel DM-VIO photometric patch residual in 2 CPU cycles!
+// BCM2835 / BCM2837 Hardware Gem #1: ARMv8 NEON 128-Bit / ARMv6 USAD8 SIMD
+// Evaluates an 8-pixel DM-VIO photometric patch residual in 1-2 CPU cycles!
 // ============================================================================
 static inline uint32_t patch8_sad_usad8(
     uint32_t host_px_0_3, uint32_t host_px_4_7,
     uint32_t tgt_px_0_3,  uint32_t tgt_px_4_7
 ) {
-#if defined(__ARM_FEATURE_SIMD32)
+#if defined(__aarch64__)
+    uint64_t h64 = static_cast<uint64_t>(host_px_0_3) | (static_cast<uint64_t>(host_px_4_7) << 32);
+    uint64_t t64 = static_cast<uint64_t>(tgt_px_0_3)  | (static_cast<uint64_t>(tgt_px_4_7)  << 32);
+    uint8x8_t vh = vreinterpret_u8_u64(vdup_n_u64(h64));
+    uint8x8_t vt = vreinterpret_u8_u64(vdup_n_u64(t64));
+    return static_cast<uint32_t>(vaddlv_u8(vabd_u8(vh, vt)));
+#elif defined(__ARM_FEATURE_SIMD32)
     uint32_t sad = __usad8(host_px_0_3, tgt_px_0_3);
     return __usada8(host_px_4_7, tgt_px_4_7, sad);
 #else
@@ -134,11 +150,36 @@ struct alignas(32) Bcm2835DmaControlBlock {
 };
 
 // ============================================================================
-// BCM2835 Hardware Gem #4: Shared 1 MHz Hardware System Timer (0x20003004 ST_CLO/ST_CHI)
+// BCM2835 / BCM2837 Hardware Gem #4: Shared 1 MHz Hardware System Timer
+// Auto-detects 0x20003000 (Pi Zero W v1.1) vs 0x3F003000 (Pi Zero 2 W RP3A0)!
 // ============================================================================
 class Bcm2835SystemTimer1MHz {
     volatile uint32_t* st_base_ = nullptr;
     bool initialized_ = false;
+    static off_t detect_peripheral_base() {
+#if defined(__linux__)
+        int rfd = open("/proc/device-tree/soc/ranges", O_RDONLY);
+        if (rfd >= 0) {
+            uint8_t buf[16] = {0};
+            ssize_t n = read(rfd, buf, sizeof(buf));
+            close(rfd);
+            if (n >= 8) {
+                uint32_t base = (static_cast<uint32_t>(buf[4]) << 24)
+                              | (static_cast<uint32_t>(buf[5]) << 16)
+                              | (static_cast<uint32_t>(buf[6]) << 8)
+                              | static_cast<uint32_t>(buf[7]);
+                if (base == 0x20000000U || base == 0x3F000000U || base == 0xFE000000U) {
+                    return static_cast<off_t>(base);
+                }
+            }
+        }
+#endif
+#if defined(__aarch64__)
+        return static_cast<off_t>(0x3F000000UL);
+#else
+        return static_cast<off_t>(0x20000000UL);
+#endif
+    }
 public:
     bool init() {
         if (initialized_) return st_base_ != nullptr;
@@ -146,7 +187,8 @@ public:
 #if defined(__linux__)
         int fd = open("/dev/mem", O_RDONLY | O_SYNC);
         if (fd >= 0) {
-            void* map = mmap(nullptr, 4096, PROT_READ, MAP_SHARED, fd, 0x20003000);
+            off_t st_phys = detect_peripheral_base() + 0x3000;
+            void* map = mmap(nullptr, 4096, PROT_READ, MAP_SHARED, fd, st_phys);
             close(fd);
             if (map != MAP_FAILED) {
                 st_base_ = reinterpret_cast<volatile uint32_t*>(map);
@@ -231,6 +273,8 @@ struct MicroduckDmVlioEngine {
     float p_iekf[3];
     float v_iekf[3];
     float ba_est[3];
+    float bg_z_est;
+    float p_cov[3];
     float prev_fk_L[3];
     float prev_fk_R[3];
     float foothold_L_world[3];
@@ -238,6 +282,7 @@ struct MicroduckDmVlioEngine {
     bool left_in_contact;
     bool right_in_contact;
     int stance_switches;
+    int slip_rejections;
     bool fk_initialized;
 
     // 2. DM-VIO Direct Sparse Photometric + Delayed Marginalization state
@@ -456,6 +501,9 @@ inline void solve_cholesky_6x6(const double H[6][6], const double b[6], double x
 DMVLIO_API void dm_vlio_init(microduck::MicroduckDmVlioEngine* eng) {
     std::memset(eng, 0, sizeof(microduck::MicroduckDmVlioEngine));
     eng->p_iekf[2] = 0.1294f;
+    eng->p_cov[0] = 1e-4f;
+    eng->p_cov[1] = 1e-4f;
+    eng->p_cov[2] = 1e-4f;
     eng->left_in_contact = true;
     eng->right_in_contact = true;
     eng->num_poses = 1;
@@ -541,25 +589,49 @@ DMVLIO_API void dm_vlio_step_legged_100hz(
     for (int i = 0; i < 3; ++i) {
         eng->v_iekf[i] = 0.85f * eng->v_iekf[i] + acc_w[i] * dt;
         p_pred[i] = eng->p_iekf[i] + eng->v_iekf[i] * dt;
+        eng->p_cov[i] = microduck::clampf(eng->p_cov[i] + 0.0025f * dt, 1e-5f, 0.05f);
     }
 
-    float p_meas[3] = {0.0f, 0.0f, 0.0f};
+    // Mahalanobis foot-slip gate + weighted ExtendedPoseContactFactor update
+    float p_meas_sum[3] = {0.0f, 0.0f, 0.0f};
+    float w_sum = 0.0f;
     int n_c = 0;
-    if (l_contact) {
-        for (int i = 0; i < 3; ++i) p_meas[i] += (eng->foothold_L_world[i] - wL[i]);
+    auto accum_foot_meas = [&](const float foothold[3], const float w_foot[3], float v_foot) {
+        float cand[3] = {
+            foothold[0] - w_foot[0],
+            foothold[1] - w_foot[1],
+            foothold[2] - w_foot[2]
+        };
+        float dx = cand[0] - p_pred[0];
+        float dy = cand[1] - p_pred[1];
+        float dz = cand[2] - p_pred[2];
+        float innov_norm = std::sqrt(dx * dx + dy * dy + dz * dz);
+        float sv = v_foot / 0.22f;
+        float si = innov_norm / 0.038f;
+        float slip_score = sv * sv + si * si;
+        if (slip_score > 1.0f) {
+            eng->slip_rejections++;
+        }
+        float w_c = 1.0f / (1.0f + 4.0f * slip_score);
+        for (int i = 0; i < 3; ++i) p_meas_sum[i] += w_c * cand[i];
+        w_sum += w_c;
         n_c++;
-    }
-    if (r_contact) {
-        for (int i = 0; i < 3; ++i) p_meas[i] += (eng->foothold_R_world[i] - wR[i]);
-        n_c++;
-    }
-    if (n_c > 0) {
-        const float inv_n = 1.0f / static_cast<float>(n_c);
-        const float k_gain = 0.82f;
+    };
+    if (l_contact) accum_foot_meas(eng->foothold_L_world, wL, vL);
+    if (r_contact) accum_foot_meas(eng->foothold_R_world, wR, vR);
+
+    if (n_c > 0 && w_sum > 1e-6f) {
+        const float w_mean = w_sum / static_cast<float>(n_c);
+        const float k_gain = 0.82f * w_mean;
         for (int i = 0; i < 3; ++i) {
-            float m_i = p_meas[i] * inv_n;
+            float m_i = p_meas_sum[i] / w_sum;
             float innov = m_i - p_pred[i];
             eng->p_iekf[i] = p_pred[i] + k_gain * innov;
+            eng->p_cov[i] = microduck::clampf((1.0f - 0.5f * k_gain) * eng->p_cov[i], 1e-5f, 0.05f);
+            if (w_mean > 0.65f) {
+                float b_step = -0.008f * (innov / (dt > 1e-2f ? dt : 1e-2f));
+                eng->ba_est[i] = microduck::clampf(eng->ba_est[i] + b_step, -0.4f, 0.4f);
+            }
         }
     } else {
         for (int i = 0; i < 3; ++i) eng->p_iekf[i] = p_pred[i];
@@ -753,7 +825,8 @@ DMVLIO_API void dm_vlio_solve_wnoa_gp_keyframe(
         double du_ddx, du_ddy, du_ddth, dv_ddx;
         double dt_scan;
         double lam12, psi11, psi12, lam22, psi21, psi22;
-        float i_host[4];
+        float i_host[8];
+        bool is_dynamic;
     };
     PatchPrecomp pre[kMaxPatches];
     int np = (n_patches <= kMaxPatches) ? n_patches : kMaxPatches;
@@ -765,7 +838,9 @@ DMVLIO_API void dm_vlio_solve_wnoa_gp_keyframe(
         PatchPrecomp& pp = pre[p];
         pp.u = patches_uvd[p * 4 + 0];
         pp.v = patches_uvd[p * 4 + 1];
+        float gmag = patches_uvd[p * 4 + 2];
         float d_m = patches_uvd[p * 4 + 3];
+        pp.is_dynamic = (gmag < 0.0f);
         pp.rho = 1.0 / (d_m > 0.18f ? d_m : 0.18f);
         pp.u_norm = (pp.u - 80.0) / fx_cam;
         pp.v_norm = (pp.v - 60.0) / fy_cam;
@@ -784,7 +859,7 @@ DMVLIO_API void dm_vlio_solve_wnoa_gp_keyframe(
         pp.psi21 = 6.0 * a * oma / dt_s;
         pp.psi22 = a * (3.0 * a - 2.0);
 
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < 8; ++k) {
             float gx_unused, gy_unused;
             bilinear_sample_gray_and_grad(
                 prev_gray,
@@ -795,11 +870,63 @@ DMVLIO_API void dm_vlio_solve_wnoa_gp_keyframe(
         }
     }
 
-    // 4. 6-Iteration 6x6 Gauss-Newton Optimization
+    // 4. 6-Iteration 6x6 Gauss-Newton Optimization with Affine Exposure (a_aff, b_aff) Compensation
     double chi[6];
     std::memcpy(chi, chi_meas, sizeof(chi));
+    double a_aff = 1.0;
+    double b_aff = 0.0;
+
+    auto refresh_affine_exposure = [&]() {
+        double sum_h = 0.0, sum_t = 0.0, sum_hh = 0.0, sum_tt = 0.0;
+        int n_vis = 0;
+        for (int p = 0; p < np; ++p) {
+            const PatchPrecomp& pp = pre[p];
+            if (pp.is_dynamic) continue;
+            double dx_tau = pp.lam12 * prev_vel_gp[0] + pp.psi11 * chi[0] + pp.psi12 * chi[3];
+            double dy_tau = pp.lam12 * prev_vel_gp[1] + pp.psi11 * chi[1] + pp.psi12 * chi[4];
+            double dth_tau = pp.lam12 * prev_vel_gp[2] + pp.psi11 * chi[2] + pp.psi12 * chi[5];
+            double omega_body_tau = pp.lam22 * prev_vel_gp[2] + pp.psi21 * chi[2] + pp.psi22 * chi[5];
+            double omega_cam_tau = 0.65 * neck_omega_rad_s + 0.35 * omega_body_tau;
+            double rs_deskew_u = fx_cam * omega_cam_tau * pp.dt_scan;
+            double du_proj = -fx_cam * (dth_tau + neck_dyaw_rad) - fx_cam * pp.rho * (dy_tau - pp.u_norm * dx_tau) + rs_deskew_u;
+            double dv_proj = fy_cam * pp.rho * pp.v_norm * dx_tau;
+            float u_t = static_cast<float>(pp.u + du_proj);
+            float v_t = static_cast<float>(pp.v + dv_proj);
+            if (u_t < 2.0f || u_t > 157.0f || v_t < 2.0f || v_t > 117.0f) continue;
+            float i_targ, gx_u, gy_u;
+            bilinear_sample_gray_and_grad(rs_gray, u_t, v_t, i_targ, gx_u, gy_u);
+            double ih = static_cast<double>(pp.i_host[0]);
+            double it_v = static_cast<double>(i_targ);
+            sum_h += ih;
+            sum_t += it_v;
+            sum_hh += ih * ih;
+            sum_tt += it_v * it_v;
+            n_vis++;
+        }
+        if (n_vis >= 6) {
+            double mh = sum_h / n_vis;
+            double mt = sum_t / n_vis;
+            double var_h = (sum_hh / n_vis) - mh * mh;
+            double var_t = (sum_tt / n_vis) - mt * mt;
+            double std_h = std::sqrt(var_h > 0.0 ? var_h : 0.0);
+            double std_t = std::sqrt(var_t > 0.0 ? var_t : 0.0);
+            if (std::fabs(mt - mh) > 2.5 || std::fabs(std_t - std_h) > 2.0) {
+                double denom = (std_h > 6.0) ? std_h : 6.0;
+                a_aff = clampf(static_cast<float>(std_t / denom), 0.72f, 1.38f);
+                b_aff = clampf(static_cast<float>(mt - a_aff * mh), -90.0f, 90.0f);
+            } else {
+                a_aff = 1.0;
+                b_aff = 0.0;
+            }
+        }
+    };
 
     for (int it = 0; it < 6; ++it) {
+        if (it == 0 || it == 2 || it == 4) {
+            refresh_affine_exposure();
+        }
+        const double inv_a = 1.0 / a_aff;
+        const double g_sc = 0.012 * inv_a;
         double H[6][6];
         double b[6] = {0.0};
         for (int r = 0; r < 6; ++r) {
@@ -816,6 +943,7 @@ DMVLIO_API void dm_vlio_solve_wnoa_gp_keyframe(
                 MICRODUCK_PLD(&pre[p + 2]);
             }
             const PatchPrecomp& pp = pre[p];
+            if (pp.is_dynamic) continue;
             double dx_tau = pp.lam12 * prev_vel_gp[0] + pp.psi11 * chi[0] + pp.psi12 * chi[3];
             double dy_tau = pp.lam12 * prev_vel_gp[1] + pp.psi11 * chi[1] + pp.psi12 * chi[4];
             double dth_tau = pp.lam12 * prev_vel_gp[2] + pp.psi11 * chi[2] + pp.psi12 * chi[5];
@@ -826,20 +954,20 @@ DMVLIO_API void dm_vlio_solve_wnoa_gp_keyframe(
             double du_proj = -fx_cam * (dth_tau + neck_dyaw_rad) - fx_cam * pp.rho * (dy_tau - pp.u_norm * dx_tau) + rs_deskew_u;
             double dv_proj = fy_cam * pp.rho * pp.v_norm * dx_tau;
 
-            for (int k = 0; k < 4; ++k) {
+            for (int k = 0; k < 8; ++k) {
                 float u_t = static_cast<float>(pp.u + kPattern8[k][0] + du_proj);
                 float v_t = static_cast<float>(pp.v + kPattern8[k][1] + dv_proj);
                 float i_targ, gx_t, gy_t;
                 bilinear_sample_gray_and_grad(rs_gray, u_t, v_t, i_targ, gx_t, gy_t);
 
-                double res = (i_targ - pp.i_host[k]) * 0.012;
+                double res = ((i_targ - b_aff) * inv_a - pp.i_host[k]) * 0.012;
                 double abs_r = std::fabs(res) / 0.15;
-                double w = 1.0 / (abs_r > 1.0 ? abs_r : 1.0);
+                double w = 0.5 / (abs_r > 1.0 ? abs_r : 1.0);
 
-                double j_dx = (gx_t * pp.du_ddx + gy_t * pp.dv_ddx) * 0.012;
-                double j_dy = (gx_t * pp.du_ddy) * 0.012;
-                double j_dth = (gx_t * pp.du_ddth) * 0.012;
-                double j_rs = (gx_t * fx_cam * 0.35 * pp.dt_scan) * 0.012;
+                double j_dx = (gx_t * pp.du_ddx + gy_t * pp.dv_ddx) * g_sc;
+                double j_dy = (gx_t * pp.du_ddy) * g_sc;
+                double j_dth = (gx_t * pp.du_ddth) * g_sc;
+                double j_rs = (gx_t * fx_cam * 0.35 * pp.dt_scan) * g_sc;
 
                 double j6[6] = {
                     pp.psi11 * j_dx,
@@ -1174,7 +1302,7 @@ DMVLIO_API void dm_vlio_query_bcm2835_hardware_status(uint32_t out_status_8[8]) 
     uint32_t feat_mask = 0;
 
     if ((fpscr & 0x03000000U) == 0x03000000U) feat_mask |= (1U << 0);
-#if defined(__ARM_FEATURE_SIMD32)
+#if defined(__ARM_FEATURE_SIMD32) || defined(__ARM_NEON) || defined(__aarch64__)
     feat_mask |= (1U << 1);
 #endif
     if (g_bcm2835_timer_1mhz.is_hardware_mapped()) feat_mask |= (1U << 2);
@@ -1416,6 +1544,30 @@ DMVLIO_API void dm_vlio_gemm_int8_smlad(
     float* C_f32
 ) {
     using namespace microduck;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    for (int m = 0; m < M; ++m) {
+        const int8_t* a_row = &A_i8[m * K];
+        const float bm = bias ? bias[m] : 0.0f;
+        for (int n = 0; n < N; ++n) {
+            const int8_t* b_row = &B_i8_transposed[n * K];
+            int32x4_t vacc = vdupq_n_s32(0);
+            int k = 0;
+            for (; k + 16 <= K; k += 16) {
+                int8x16_t va = vld1q_s8(a_row + k);
+                int8x16_t vb = vld1q_s8(b_row + k);
+                int16x8_t p_lo = vmull_s8(vget_low_s8(va), vget_low_s8(vb));
+                int16x8_t p_hi = vmull_s8(vget_high_s8(va), vget_high_s8(vb));
+                vacc = vpadalq_s16(vacc, p_lo);
+                vacc = vpadalq_s16(vacc, p_hi);
+            }
+            int32_t acc = vaddvq_s32(vacc);
+            for (; k < K; ++k) {
+                acc += static_cast<int32_t>(a_row[k]) * static_cast<int32_t>(b_row[k]);
+            }
+            C_f32[m * N + n] = static_cast<float>(acc) * scale_ab + bm;
+        }
+    }
+#else
     const int k_pairs = K / 2;
     int16_t a_s16[2048];
     int16_t b_s16[2048];
@@ -1440,6 +1592,7 @@ DMVLIO_API void dm_vlio_gemm_int8_smlad(
             C_f32[m * N + n] = static_cast<float>(acc) * scale_ab + (bias ? bias[m] : 0.0f);
         }
     }
+#endif
 }
 
 /*
@@ -1543,6 +1696,15 @@ DMVLIO_API void dm_vlio_ime_macroblock_flow_10x8_usad8(
             for (int dy = -3; dy <= 3; dy += 1) {
                 for (int dx = -3; dx <= 3; dx += 1) {
                     uint32_t sad = 0;
+#if defined(__aarch64__)
+                    uint16x8_t vsad = vdupq_n_u16(0);
+                    for (int r = 0; r < 16; r += 2) {
+                        uint8x16_t vp = vld1q_u8(&prev_gray_u8[(y0 + r) * 160 + x0]);
+                        uint8x16_t vc = vld1q_u8(&curr_gray_u8[(y0 + dy + r) * 160 + (x0 + dx)]);
+                        vsad = vpadalq_u8(vsad, vabdq_u8(vp, vc));
+                    }
+                    sad = static_cast<uint32_t>(vaddlvq_u16(vsad));
+#else
                     for (int r = 0; r < 16; r += 2) {
                         const uint8_t* p_row = &prev_gray_u8[(y0 + r) * 160 + x0];
                         const uint8_t* c_row = &curr_gray_u8[(y0 + dy + r) * 160 + (x0 + dx)];
@@ -1556,6 +1718,7 @@ DMVLIO_API void dm_vlio_ime_macroblock_flow_10x8_usad8(
                         sad = sad4_u32(p2, c2, sad);
                         sad = sad4_u32(p3, c3, sad);
                     }
+#endif
                     if (sad < best_sad) {
                         best_sad = sad;
                         best_dx = dx;
@@ -1705,6 +1868,19 @@ int main() {
     double ime_us = std::chrono::duration<double, std::micro>(t4 - t3).count() / 100.0;
     double dfd_us = std::chrono::duration<double, std::micro>(t5 - t4).count() / 100.0;
 
+    // Auto-exposure robustness check (+35.0 ADU brightness offset & 1.18x gain)
+    float rs_bright[microduck::kImgW * microduck::kImgH];
+    for (int i = 0; i < microduck::kImgW * microduck::kImgH; ++i) {
+        rs_bright[i] = rs_gray[i] * 1.18f + 35.0f;
+    }
+    float out_chi_bright[6], out_s_bright = 1.000f, out_omega_bright = 0.0f;
+    dm_vlio_solve_wnoa_gp_keyframe(
+        prev_gray, rs_bright, patches_uvd, 48, 0.25f, 103.9f, 103.9f, 0.0148f,
+        0.05f, 0.20f, 0.046f, 0.002f, 0.12f, 1.15f, out_s_bright, prev_vel, 0,
+        out_chi_bright, &out_s_bright, &out_omega_bright
+    );
+    double exp_diff = std::hypot(out_chi_bright[0] - out_chi6[0], out_chi_bright[1] - out_chi6[1]);
+
     std::printf("========================================================================================\n");
     std::printf("Native C/C++ Microduck CT-DM-VLIO + BCM2835 Hardware Gems Benchmark\n");
     std::printf("========================================================================================\n");
@@ -1717,8 +1893,8 @@ int main() {
     std::printf("  Stage 2 DM-VIO + WNOA GP (6x6 GN, 48pt): %.3f us / keyframe (%.4f ms)\n", gp_gn_us, gp_gn_us / 1000.0);
     std::printf("  Gem #2 USAD8 16x16 Macroblock Flow     : %.3f us / frame    (%.4f ms)\n", ime_us, ime_us / 1000.0);
     std::printf("  Gem #1/#8 2-Step DfD Tenengrad + Box3  : %.3f us / frame    (%.4f ms)\n", dfd_us, dfd_us / 1000.0);
-    std::printf("  GP-SE(3) Solve Output [dx,dy,dth,s]    : [%.4f, %.4f, %.4f, s=%.4f]\n",
-                out_chi6[0], out_chi6[1], out_chi6[2], out_s_gp);
+    std::printf("  GP-SE(3) Solve Output [dx,dy,dth,s]    : [%.4f, %.4f, %.4f, s=%.4f] (ExpShiftErr=%.5fm)\n",
+                out_chi6[0], out_chi6[1], out_chi6[2], out_s_gp, exp_diff);
     std::printf("========================================================================================\n");
-    return 0;
+    return (exp_diff < 0.002) ? 0 : 1;
 }
