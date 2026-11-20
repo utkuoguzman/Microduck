@@ -2578,6 +2578,7 @@ def fuse_flame_macroblock_depth_and_semantics(
     rho_dfd_fused_12x16: Optional[np.ndarray] = None,
     dfd_valid_mask: Optional[np.ndarray] = None,
     return_python_pts: bool = True,
+    depth_origin_z_offset_m: float = 0.0,
 ) -> Dict[str, object]:
     """
     Metric Scale Lock (`alpha * rho_LUT + beta` from DM-VIO + VL53L0XV2 ToF Laser + 14-DoF Foot-FK)
@@ -2589,6 +2590,9 @@ def fuse_flame_macroblock_depth_and_semantics(
          Map 2 (`Dynamic 2.5D Occupancy, Elevation & Velocity Prediction Map`).
     """
     t0 = time.perf_counter()
+    if optical_depth_120x160 is not None and abs(float(depth_origin_z_offset_m)) > 1e-7:
+        _cm_off = np.asarray(cam_xmat, dtype=np.float64).reshape(3, 3)
+        cam_xpos = np.asarray(cam_xpos, dtype=np.float64).reshape(3) - float(depth_origin_z_offset_m) * _cm_off[:, 2]
     if fl.HAS_FAST_CPP:
         cam_p_c = np.ascontiguousarray(cam_xpos, dtype=np.float64).reshape(3)
         cam_m_c = np.ascontiguousarray(cam_xmat, dtype=np.float64).reshape(9)
@@ -3207,6 +3211,8 @@ class DenseSurfelMap3D:
         self.n_local_surfels = 0
         self.n_inactive_surfels = 0
         self.total_pruned_outliers = 0
+        self.total_deformed_surfels = 0
+        self.deform_events = 0
         self.dstar_incremental_replan_count = 0
         self._kf_id = 0
 
@@ -3353,10 +3359,11 @@ class DenseSurfelMap3D:
 
     update_kalman_buffers_raw = update_surfel_buffers_raw
 
-    def update_kalman_points(self, pts_3d: List[tuple]) -> None:
+    def update_kalman_points(self, pts_3d: List[tuple], kf_id: Optional[int] = -1) -> None:
         """
         Fuse explicit 3D points/surfels into `DenseSurfelMap3D` (marked mature/pinned so
         adjudicated bumps, bollards, and synthetic overhang shelves take effect immediately).
+        Defaults to `kf_id=-1` (fixed world anchor) unless a keyframe ID >= 0 is supplied.
         """
         n_pts = len(pts_3d)
         if n_pts == 0 or self._c_surfel_handle is None:
@@ -3396,7 +3403,7 @@ class DenseSurfelMap3D:
             else:
                 su[i, 3:15] = np.tile(su[i, :3], 4)
         self.update_surfel_buffers_raw(
-            sf, su if any_tex else None, None, has_opt_depth=False, init_mature=True
+            sf, su if any_tex else None, None, has_opt_depth=False, kf_id=kf_id, init_mature=True
         )
 
     def deform_surfels_with_poses(self, kf_poses_list: List[Tuple[int, float, float, float, float]]) -> int:
@@ -3409,12 +3416,124 @@ class DenseSurfelMap3D:
             return 0
         kf_ids = np.array([int(p[0]) for p in kf_poses_list], dtype=np.int32)
         poses = np.array([[float(p[1]), float(p[2]), float(p[3]), float(p[4])] for p in kf_poses_list], dtype=np.float32)
-        return int(fl.FAST_LIB.md_surfel_deform_poses(
+        deformed = int(fl.FAST_LIB.md_surfel_deform_poses(
             self._c_surfel_handle,
             n_p,
             fl.as_i32_ptr(kf_ids),
             fl.as_f32_ptr(poses),
         ))
+        if deformed > 0:
+            self.total_deformed_surfels += deformed
+            self.deform_events += 1
+        return deformed
+
+    def find_loop_candidates(
+        self,
+        cur_kf_id: int,
+        min_kf_gap: int = 6,
+        radius_m: float = 0.68,
+        max_cands: int = 2,
+        query_raw_sf: Optional[np.ndarray] = None,
+    ) -> List[int]:
+        """Find historical keyframe IDs whose 3D geometric 2DGS splat centroids overlap `cur_kf_id`."""
+        if self._c_surfel_handle is None or max_cands <= 0:
+            return []
+        if query_raw_sf is not None and len(query_raw_sf) > 0:
+            q_c = np.ascontiguousarray(query_raw_sf[:, :14], dtype=np.float32)
+            nq = int(len(q_c))
+            q_ptr = fl.as_f32_ptr(q_c)
+        else:
+            nq = 0
+            q_ptr = ctypes.POINTER(ctypes.c_float)()
+        out_ids = np.empty(int(max_cands), dtype=np.int32)
+        cnt = int(fl.FAST_LIB.md_surfel_find_loop_candidates(
+            self._c_surfel_handle,
+            int(cur_kf_id),
+            int(min_kf_gap),
+            float(radius_m),
+            nq,
+            q_ptr,
+            int(max_cands),
+            fl.as_i32_ptr(out_ids),
+        ))
+        return [int(x) for x in out_ids[:cnt].tolist()]
+
+    def align_submaps_icp_se2(
+        self,
+        ref_kf_range: Tuple[int, int],
+        src_kf_range: Tuple[int, int],
+        ref_pose_xyth: Tuple[float, float, float],
+        src_pose_xyth: Tuple[float, float, float],
+        src_raw_sf: Optional[np.ndarray] = None,
+        src_raw_u8: Optional[np.ndarray] = None,
+        max_corr_dist_m: float = 0.18,
+        max_iters: int = 6,
+        photo_weight: float = 0.0,
+        yaw_prior_lam: float = 15.0,
+    ) -> Optional[Dict[str, object]]:
+        """Run C++ Mahalanobis point-to-plane + colored floor 2DGS Surfel-ICP returning relative SE(2) and 3-sigma."""
+        if self._c_surfel_handle is None:
+            return None
+        if src_raw_sf is not None and len(src_raw_sf) > 0:
+            s_c = np.ascontiguousarray(src_raw_sf[:, :14], dtype=np.float32)
+            ns = int(len(s_c))
+            s_ptr = fl.as_f32_ptr(s_c)
+            if src_raw_u8 is not None and len(src_raw_u8) == ns:
+                u_c = np.ascontiguousarray(src_raw_u8[:, :15], dtype=np.uint8)
+                u_ptr = fl.as_u8_ptr(u_c)
+            else:
+                u_c = None
+                u_ptr = ctypes.POINTER(ctypes.c_uint8)()
+        else:
+            ns = 0
+            s_ptr = ctypes.POINTER(ctypes.c_float)()
+            u_ptr = ctypes.POINTER(ctypes.c_uint8)()
+        ref_p = np.array([float(ref_pose_xyth[0]), float(ref_pose_xyth[1]), float(ref_pose_xyth[2])], dtype=np.float64)
+        src_p = np.array([float(src_pose_xyth[0]), float(src_pose_xyth[1]), float(src_pose_xyth[2])], dtype=np.float64)
+        out_rel = np.zeros(3, dtype=np.float64)
+        out_sig = np.zeros(3, dtype=np.float64)
+        out_met = np.zeros(4, dtype=np.float64)
+        if hasattr(fl.FAST_LIB, "md_surfel_icp_align_colored_se2"):
+            ok = int(fl.FAST_LIB.md_surfel_icp_align_colored_se2(
+                self._c_surfel_handle,
+                int(ref_kf_range[0]), int(ref_kf_range[1]),
+                int(src_kf_range[0]), int(src_kf_range[1]),
+                ns, s_ptr, u_ptr,
+                fl.as_f64_ptr(ref_p),
+                fl.as_f64_ptr(src_p),
+                float(max_corr_dist_m),
+                int(max_iters),
+                float(photo_weight),
+                float(yaw_prior_lam),
+                fl.as_f64_ptr(out_rel),
+                fl.as_f64_ptr(out_sig),
+                fl.as_f64_ptr(out_met),
+            ))
+        else:
+            ok = int(fl.FAST_LIB.md_surfel_icp_align_se2(
+                self._c_surfel_handle,
+                int(ref_kf_range[0]), int(ref_kf_range[1]),
+                int(src_kf_range[0]), int(src_kf_range[1]),
+                ns, s_ptr,
+                fl.as_f64_ptr(ref_p),
+                fl.as_f64_ptr(src_p),
+                float(max_corr_dist_m),
+                int(max_iters),
+                fl.as_f64_ptr(out_rel),
+                fl.as_f64_ptr(out_sig),
+                fl.as_f64_ptr(out_met),
+            ))
+        if ok <= 0:
+            return None
+        return {
+            "rel_pose": (float(out_rel[0]), float(out_rel[1]), float(out_rel[2])),
+            "sigmas": (float(out_sig[0]), float(out_sig[1]), float(out_sig[2])),
+            "inliers": int(round(float(out_met[0]))),
+            "rmse_m": float(out_met[1]),
+            "trace_h": float(out_met[2]),
+            "align_ms": float(out_met[3]),
+            "mode_kf": int(ok - 1),
+        }
 
     def get_n_map3_unres(self, threshold: float = 0.12) -> int:
         if self._c_surfel_handle is None:
@@ -4611,6 +4730,8 @@ class DenseSurfelMap3D:
             "n_local_surfels": n_local_out,
             "n_inactive_surfels": n_inactive_out,
             "n_pruned_outliers": n_pruned_out,
+            "n_deformed_surfels": int(self.total_deformed_surfels),
+            "deform_events": int(self.deform_events),
             "counts": counts,
             "cells": cells_out,
             "dynamic_cells_25d": dyn_cells_out,
@@ -5179,12 +5300,22 @@ def run_yolo26_flame_step(
     stranger_world_xyz: Optional[Tuple[float, float, float]] = None,
     optical_depth_120x160: Optional[np.ndarray] = None,
     tof_range_m: float = -1.0,
+    kf_id: Optional[int] = None,
+    duck_body_yaw_rad: Optional[float] = None,
+    gtsam_slam: Optional[object] = None,
+    odom_delta_se2: Optional[object] = None,
+    odom_sigmas: Optional[Tuple[float, float, float]] = None,
+    gt_pose_for_eval_only: Optional[object] = None,
+    depth_origin_z_offset_m: float = 0.0,
 ) -> Dict[str, object]:
     """
     Execute the complete Phase 2 Perception, Triple-Layer 2.5D Mapping (`Map 1 + Map 2 + Map 3`),
     2-Step Differential `DfD`, `2x2` RGB Mesh Texturing, Mother-Tag Binding, `"look up"` Hugging Imprint,
-    `"cut it out"` Return-to-Mother Reset, and Incremental `D* Lite` Planning step!
+    `"cut it out"` Return-to-Mother Reset, optional 2DGS Surfel-ICP + GTSAM Optimization & Map Deformation,
+    and Incremental `D* Lite` Planning step!
     """
+    cam_xpos = np.asarray(cam_xpos, dtype=np.float64).reshape(3).copy()
+    cam_xmat = np.asarray(cam_xmat, dtype=np.float64).reshape(3, 3).copy()
     vc4 = compute_vc4_flow_16x12(
         prev_gray_160=prev_gray_160,
         curr_gray_160=curr_gray_160,
@@ -5259,6 +5390,7 @@ def run_yolo26_flame_step(
         rho_dfd_fused_12x16=mt_out.get("rho_fused_12x16"),
         dfd_valid_mask=mt_out.get("dfd_valid_mask"),
         return_python_pts=not (fl.HAS_FAST_CPP and ring_map._c_surfel_handle is not None),
+        depth_origin_z_offset_m=depth_origin_z_offset_m,
     )
     use_raw_c = ("_raw_static_f32" in flame_out) and (ring_map._c_surfel_handle is not None)
     static_pts_for_map = list(flame_out["static_pts_3d"])
@@ -5306,8 +5438,94 @@ def run_yolo26_flame_step(
                     ))
     cam_mat_3x3 = np.asarray(cam_xmat, dtype=np.float64).reshape(3, 3)
     duck_yaw_est = math.atan2(float(-cam_mat_3x3[1, 2]), float(-cam_mat_3x3[0, 2]))
-    goal_dir = (goal_xy[0] - duck_xy[0], goal_xy[1] - duck_xy[1])
-    ring_map.scroll_and_forget(duck_xy=duck_xy, goal_dir_xy=goal_dir, dt_s=dt_s, duck_yaw_rad=duck_yaw_est)
+    body_yaw_prior = float(duck_body_yaw_rad) if duck_body_yaw_rad is not None else duck_yaw_est
+    prior_duck_xy = (float(duck_xy[0]), float(duck_xy[1]))
+    goal_dir = (goal_xy[0] - prior_duck_xy[0], goal_xy[1] - prior_duck_xy[1])
+    ring_map.scroll_and_forget(
+        duck_xy=prior_duck_xy,
+        goal_dir_xy=goal_dir,
+        dt_s=dt_s,
+        kf_id=kf_id,
+        duck_yaw_rad=body_yaw_prior,
+    )
+
+    gtsam_step_out: Optional[Dict[str, object]] = None
+    if gtsam_slam is not None and kf_id is not None:
+        raw_sf_for_icp = None
+        raw_su_for_icp = None
+        if use_raw_c and len(flame_out["_raw_static_f32"]) > 0:
+            raw_icp_arr = flame_out["_raw_static_f32"]
+            raw_u8_arr = flame_out["_raw_static_u8"]
+            if flame_out["dynamic_objects_3d"]:
+                keep_mask = np.ones(len(raw_icp_arr), dtype=bool)
+                for dobj in flame_out["dynamic_objects_3d"]:
+                    dx_e = raw_icp_arr[:, 0] - float(dobj["x"])
+                    dy_e = raw_icp_arr[:, 1] - float(dobj["y"])
+                    keep_mask &= (raw_icp_arr[:, 2] < 0.060) | ((dx_e * dx_e + dy_e * dy_e) > (0.16 * 0.16))
+                raw_sf_for_icp = np.ascontiguousarray(raw_icp_arr[keep_mask], dtype=np.float32)
+                raw_su_for_icp = np.ascontiguousarray(raw_u8_arr[keep_mask], dtype=np.uint8)
+            else:
+                raw_sf_for_icp = raw_icp_arr
+                raw_su_for_icp = raw_u8_arr
+        slam_step_kw: Dict[str, object] = {
+            "kf_idx": int(kf_id),
+            "d_odom_se2": odom_delta_se2,
+            "surfel_map": ring_map,
+            "src_raw_sf": raw_sf_for_icp,
+            "src_raw_u8": raw_su_for_icp,
+            "gt_pose_for_eval_only": gt_pose_for_eval_only,
+        }
+        if odom_sigmas is not None:
+            slam_step_kw["odom_sigmas"] = odom_sigmas
+        gtsam_step_out = gtsam_slam.step_keyframe_from_vio_and_surfels(**slam_step_kw)
+        opt_x, opt_y, opt_th = gtsam_step_out["opt_pose_xyth"]
+        px0, py0 = prior_duck_xy
+        dth_s = math.atan2(math.sin(opt_th - body_yaw_prior), math.cos(opt_th - body_yaw_prior))
+        if abs(opt_x - px0) > 1e-6 or abs(opt_y - py0) > 1e-6 or abs(dth_s) > 1e-6:
+            c_s, s_s = math.cos(dth_s), math.sin(dth_s)
+            rx_c, ry_c = float(cam_xpos[0]) - px0, float(cam_xpos[1]) - py0
+            cam_xpos[0] = opt_x + c_s * rx_c - s_s * ry_c
+            cam_xpos[1] = opt_y + s_s * rx_c + c_s * ry_c
+            R_dz = np.array([[c_s, -s_s, 0.0], [s_s, c_s, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+            cam_xmat = R_dz @ cam_xmat
+            cam_mat_3x3 = cam_xmat
+            duck_yaw_est = math.atan2(float(-cam_mat_3x3[1, 2]), float(-cam_mat_3x3[0, 2]))
+            if use_raw_c and len(flame_out["_raw_static_f32"]) > 0:
+                sf_arr = flame_out["_raw_static_f32"]
+                rx_a = sf_arr[:, 0] - px0
+                ry_a = sf_arr[:, 1] - py0
+                sf_arr[:, 0] = opt_x + c_s * rx_a - s_s * ry_a
+                sf_arr[:, 1] = opt_y + s_s * rx_a + c_s * ry_a
+                nx_a = sf_arr[:, 4].copy()
+                ny_a = sf_arr[:, 5].copy()
+                sf_arr[:, 4] = c_s * nx_a - s_s * ny_a
+                sf_arr[:, 5] = s_s * nx_a + c_s * ny_a
+                tx_a = sf_arr[:, 11].copy()
+                ty_a = sf_arr[:, 12].copy()
+                sf_arr[:, 11] = c_s * tx_a - s_s * ty_a
+                sf_arr[:, 12] = s_s * tx_a + c_s * ty_a
+            if flame_out.get("_raw_dyn_f32") is not None and len(flame_out["_raw_dyn_f32"]) > 0:
+                df_arr = flame_out["_raw_dyn_f32"]
+                rx_d = df_arr[:, 0] - px0
+                ry_d = df_arr[:, 1] - py0
+                df_arr[:, 0] = opt_x + c_s * rx_d - s_s * ry_d
+                df_arr[:, 1] = opt_y + s_s * rx_d + c_s * ry_d
+            for dobj in flame_out["dynamic_objects_3d"]:
+                rx_o = float(dobj["x"]) - px0
+                ry_o = float(dobj["y"]) - py0
+                dobj["x"] = round(opt_x + c_s * rx_o - s_s * ry_o, 3)
+                dobj["y"] = round(opt_y + s_s * rx_o + c_s * ry_o, 3)
+            if not use_raw_c and static_pts_for_map:
+                transformed_pts = []
+                for pt in static_pts_for_map:
+                    pt_l = list(pt)
+                    rx_p, ry_p = float(pt_l[0]) - px0, float(pt_l[1]) - py0
+                    pt_l[0] = opt_x + c_s * rx_p - s_s * ry_p
+                    pt_l[1] = opt_y + s_s * rx_p + c_s * ry_p
+                    transformed_pts.append(tuple(pt_l))
+                static_pts_for_map = transformed_pts
+        duck_xy = (float(opt_x), float(opt_y))
+
     ankle_tag_out = ring_map.detect_and_track_ankle_tag_25d(
         rgb_160=rgb_160,
         rho_lut_12x16=mt_out["rho_lut_12x16"],
@@ -5338,6 +5556,7 @@ def run_yolo26_flame_step(
             fx_160=fx_160,
             fy_160=fy_160,
             has_opt_depth=bool(flame_out.get("has_opt_depth", False)),
+            kf_id=kf_id,
         )
         ring_map.update_dynamic_map_25d(
             dynamic_pts_3d=[],
@@ -5350,7 +5569,7 @@ def run_yolo26_flame_step(
                 pt for pt in static_pts_for_map
                 if float(pt[2]) < 0.060 or all(math.hypot(float(pt[0]) - dx, float(pt[1]) - dy) > 0.16 for dx, dy in dyn_excl_xy)
             ]
-        ring_map.update_kalman_points(static_pts_for_map)
+        ring_map.update_kalman_points(static_pts_for_map, kf_id=kf_id)
         ring_map.update_dynamic_map_25d(
             dynamic_pts_3d=flame_out["dynamic_pts_3d"],
             dynamic_objects_3d=flame_out["dynamic_objects_3d"],
@@ -5439,6 +5658,10 @@ def run_yolo26_flame_step(
         "collision_state": collision_out,
         "ring_map": rm_stats,
     }
+    if gtsam_step_out is not None:
+        out_dict["gtsam_surfel_slam"] = gtsam_step_out
+        out_dict["slam_cam_xpos"] = [float(v) for v in cam_xpos]
+        out_dict["slam_cam_xmat"] = [float(v) for v in np.asarray(cam_xmat).reshape(9)]
     if render_windows:
         out_dict["_depth_win_rgb"] = render_depth_window_rgb(
             rgb_160, mt_out, flame_out, rm_stats=rm_stats, duck_xy=duck_xy, goal_xy=plan_goal_xy

@@ -121,6 +121,37 @@ def _load_fast_loop_lib() -> Optional[ctypes.CDLL]:
                 ]
                 lib.md_surfel_deform_poses.restype = ctypes.c_int
 
+                lib.md_surfel_find_loop_candidates.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_int, ctypes.c_int, ctypes.c_float,
+                    ctypes.c_int, _F32_P,
+                    ctypes.c_int, _I32_P,
+                ]
+                lib.md_surfel_find_loop_candidates.restype = ctypes.c_int
+
+                lib.md_surfel_icp_align_se2.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_int, ctypes.c_int,
+                    ctypes.c_int, ctypes.c_int,
+                    ctypes.c_int, _F32_P,
+                    _F64_P, _F64_P,
+                    ctypes.c_float, ctypes.c_int,
+                    _F64_P, _F64_P, _F64_P,
+                ]
+                lib.md_surfel_icp_align_se2.restype = ctypes.c_int
+
+                lib.md_surfel_icp_align_colored_se2.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_int, ctypes.c_int,
+                    ctypes.c_int, ctypes.c_int,
+                    ctypes.c_int, _F32_P, _U8_P,
+                    _F64_P, _F64_P,
+                    ctypes.c_float, ctypes.c_int,
+                    ctypes.c_float, ctypes.c_float,
+                    _F64_P, _F64_P, _F64_P,
+                ]
+                lib.md_surfel_icp_align_colored_se2.restype = ctypes.c_int
+
                 lib.md_surfel_stamp_dynamic.argtypes = [
                     ctypes.c_void_p,
                     ctypes.c_int, _F32_P,

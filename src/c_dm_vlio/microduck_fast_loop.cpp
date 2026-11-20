@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <queue>
 #include <unordered_map>
 #include <utility>
@@ -1094,7 +1095,7 @@ MD_API void md_fuse_flame_and_unproject(
         double u = p[0], v = p[1], dm = p[2], xw = p[3], yw = p[4], zw = p[5];
         int mc = clampi(static_cast<int>(u / 10.0), 0, 15);
         int mr = clampi(static_cast<int>(v / 10.0), 0, 11);
-        if (dyn_nb_mask[mr * 16 + mc] || dm > 1.85 || zw < -0.03 || zw > 0.75 || v < 6.0) continue;
+        if (dyn_nb_mask[mr * 16 + mc] || dm > 2.85 || zw < -0.03 || zw > 0.75 || v < 6.0) continue;
         float s2 = static_cast<float>(std::max(1e-5, std::pow(0.005 * dm * dm, 2.0)));
         sample_rgb_swatch_2x2_c(rgb_160, static_cast<float>(u), static_cast<float>(v), rgb3, sw12);
         bool sees_floor = false;
@@ -1127,7 +1128,7 @@ MD_API void md_fuse_flame_and_unproject(
     }
 
     // 1A-ToF
-    if (tof_valid && sem_tag_12x16[mb_r_tof * 16 + mb_c_tof] == 0 && tof_range_m <= 1.85f) {
+    if (tof_valid && sem_tag_12x16[mb_r_tof * 16 + mb_c_tof] == 0 && tof_range_m <= 2.85f) {
         double zw_t = pt_tof_w[2];
         if (zw_t >= -0.03 && zw_t <= 0.75) {
             sample_rgb_swatch_2x2_c(rgb_160, static_cast<float>(u_tof), static_cast<float>(v_tof), rgb3, sw12);
@@ -1192,7 +1193,10 @@ MD_API void md_fuse_flame_and_unproject(
                             double rc = std::max(0.45, alpha * rho_lut_12x16[mr * 16 + mc] + beta);
                             dm = static_cast<float>(1.0 / rc);
                         }
-                        if (dm < 0.16f || dm > 2.20f) continue;
+                        float px_u1 = static_cast<float>((x + 0.5 - 80.0) / fx_160);
+                        float py_u1 = static_cast<float>(-(y + 0.5 - 60.0) / fy_160);
+                        float r_euc1 = dm * std::sqrt(px_u1 * px_u1 + py_u1 * py_u1 + 1.0f);
+                        if (dm < 0.16f || dm > 3.45f || r_euc1 > 4.35f) continue;
                         float lum = rgb_160
                             ? (0.299f * rgb_160[(y * kW + x) * 3 + 0] + 0.587f * rgb_160[(y * kW + x) * 3 + 1] + 0.114f * rgb_160[(y * kW + x) * 3 + 2])
                             : 110.0f;
@@ -1231,10 +1235,12 @@ MD_API void md_fuse_flame_and_unproject(
             for (int x = 0; x < kW; ++x) {
                 int mc = x / 10;
                 if (dyn_nb_mask[mr * 16 + mc]) continue;
+                double uray = x + 0.5;
+                double xn = (uray - 80.0) * inv_fx;
                 float dm;
                 if (has_opt_depth && opt_depth_120x160) {
                     dm = opt_depth_120x160[y * kW + x];
-                    if (dm < 0.16f || dm > 1.85f) continue;
+                    if (dm < 0.16f || dm > 3.45f || dm * std::sqrt(xn * xn + yn * yn + 1.0) > 4.35) continue;
                 } else {
                     if (mr < 7 || x < 10 || x >= 150) continue;
                     double rc = std::max(0.55, alpha * rho_lut_12x16[mr * 16 + mc] + beta);
@@ -1244,8 +1250,6 @@ MD_API void md_fuse_flame_and_unproject(
                 float rho_p = 1.0f / dm;
                 const uint8_t* rp = rgb_160 ? (rgb_160 + (y * kW + x) * 3) : nullptr;
                 float lum = rp ? (0.299f * rp[0] + 0.587f * rp[1] + 0.114f * rp[2]) : 96.0f;
-                double uray = x + 0.5;
-                double xn = (uray - 80.0) * inv_fx;
 
                 int sc_base = x >> 2;
                 int sc_lo = std::max(0, sc_base - ((x & 3) < 2 ? 1 : 0));
@@ -1314,12 +1318,13 @@ MD_API void md_fuse_flame_and_unproject(
                 double u_m = sa.sum_u * inv_n;
                 double v_m = sa.sum_v * inv_n;
                 double rho_m = sa.sum_rho * inv_n;
-                if (rho_m < 0.45) continue;
+                if (rho_m < 0.289) continue;
                 double d_sp = 1.0 / rho_m;
-                if (d_sp < 0.16 || d_sp > 1.85) continue;
+                if (d_sp < 0.16 || d_sp > 3.45) continue;
 
                 double xn_c = (u_m - 80.0) * inv_fx;
                 double yn_c = -(v_m - 60.0) * inv_fy;
+                if (d_sp * std::sqrt(xn_c * xn_c + yn_c * yn_c + 1.0) > 4.35) continue;
                 double xc = xn_c * d_sp, yc = yn_c * d_sp, zc = -d_sp;
                 double rz = cam_xmat_9[6] * xc + cam_xmat_9[7] * yc + cam_xmat_9[8] * zc;
                 if (!has_opt_depth && rz >= -0.025) continue;
@@ -1615,8 +1620,8 @@ MD_API void md_fuse_flame_and_unproject(
 
 namespace {
 
-constexpr size_t kMaxLocalSurfels = 8192;
-constexpr size_t kMaxInactiveSurfels = 65536;
+constexpr size_t kMaxLocalSurfels = 32768;
+constexpr size_t kMaxInactiveSurfels = 262144;
 
 struct SurfelElement {
     float px, py, pz;        // 3D world position (m)
@@ -1688,6 +1693,9 @@ struct MdSurfelMapHandle {
     uint16_t frame_counter = 0;
     int total_pruned_outliers = 0;
     int dstar_replan_count = 0;
+    int total_deformed_surfels = 0;
+    int deform_events = 0;
+    std::mutex mtx;
 
     // HKUST DenseSurfelMapping two-pool surfel storage + keyframe pose table
     std::vector<SurfelElement> local_surfels;
@@ -1877,6 +1885,8 @@ MD_API int md_surfel_maintain_local(
     int* out_stats_4
 ) {
     auto* h = static_cast<MdSurfelMapHandle*>(handle);
+    if (!h) return 0;
+    std::lock_guard<std::mutex> lk(h->mtx);
     const int n = h->n;
     const float res = h->res;
     h->frame_counter += 1;
@@ -2061,6 +2071,8 @@ MD_API void md_surfel_fuse_observations(
     int init_mature
 ) {
     auto* h = static_cast<MdSurfelMapHandle*>(handle);
+    if (!h) return;
+    std::lock_guard<std::mutex> lk(h->mtx);
     const int n = h->n;
     const float res = h->res;
     const int i_min = h->i_min, i_max = h->i_max, j_min = h->j_min, j_max = h->j_max;
@@ -2084,7 +2096,7 @@ MD_API void md_surfel_fuse_observations(
             const float* pf = pts_f32_14 + p * 14;
             double rx = pf[0] - cx0, ry = pf[1] - cy0, rz = pf[2] - cz0;
             double d = -(r20 * rx + r21 * ry + r22 * rz);
-            if (d < 0.14 || d > 1.85) continue;
+            if (d < 0.14 || d > 2.85) continue;
             double px = r00 * rx + r01 * ry + r02 * rz;
             double py = r10 * rx + r11 * ry + r12 * rz;
             int bu = static_cast<int>((80.0 + fx_160 * (px / d)) / 4.0);
@@ -2101,7 +2113,7 @@ MD_API void md_surfel_fuse_observations(
             if (!s.pinned && s.z_bot_hint < 0.055f) {
                 double rx = s.px - cx0, ry = s.py - cy0, rz = s.pz - cz0;
                 double ds = -(r20 * rx + r21 * ry + r22 * rz);
-                if (ds >= 0.16 && ds <= 1.75) {
+                if (ds >= 0.16 && ds <= 2.70) {
                     double px = r00 * rx + r01 * ry + r02 * rz;
                     double py = r10 * rx + r11 * ry + r12 * rz;
                     int bu = static_cast<int>((80.0 + fx_160 * (px / ds)) / 4.0);
@@ -2166,18 +2178,55 @@ MD_API void md_surfel_fuse_observations(
             make_ortho_tangent(nx_in, ny_in, nz_in, tux_in, tuy_in, tuz_in);
         }
 
-        int iw = floor_div_m(xw, res);
-        int jw = floor_div_m(yw, res);
-        if (iw < i_min || iw > i_max || jw < j_min || jw > j_max) continue;
-        int li = iw - i_min;
-        int lj = jw - j_min;
-
         const bool in_oh = (z_bot_in >= 0.055f);
         float zb_eff = in_oh ? std::max(0.055f, std::min(zw, z_bot_in)) : 0.0f;
         float zt_eff = in_oh ? std::max({zw, z_top_in, zb_eff + 0.03f}) : std::max(0.0f, z_top_in);
-
         const uint8_t* rgb_3 = pts_u8_15 ? (pts_u8_15 + p * 15) : default_rgb;
         const uint8_t* sw_2x2 = pts_u8_15 ? (pts_u8_15 + p * 15 + 3) : default_sw;
+
+        int iw = floor_div_m(xw, res);
+        int jw = floor_div_m(yw, res);
+        if (iw < i_min || iw > i_max || jw < j_min || jw > j_max) {
+            // Preserve out-of-window steep wall/structure 2DGS splats in `inactive_surfels` for long-range Surfel-ICP
+            float hn2 = nx_in * nx_in + ny_in * ny_in;
+            if (hn2 >= 0.16f && (zw >= 0.04f || z_bot_in >= 0.055f) &&
+                h->inactive_surfels.size() < kMaxInactiveSurfels) {
+                bool dup = false;
+                size_t check_start = (h->inactive_surfels.size() > 96) ? (h->inactive_surfels.size() - 96) : 0;
+                for (size_t ii = check_start; ii < h->inactive_surfels.size(); ++ii) {
+                    const auto& isf = h->inactive_surfels[ii];
+                    float dx = isf.px - xw, dy = isf.py - yw, dz = isf.pz - zw;
+                    if (dx * dx + dy * dy + dz * dz < (0.035f * 0.035f) &&
+                        (isf.nx * nx_in + isf.ny * ny_in + isf.nz * nz_in) >= 0.70f) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    SurfelElement sf{};
+                    sf.px = xw; sf.py = yw; sf.pz = std::max(0.0f, zw);
+                    sf.nx = nx_in; sf.ny = ny_in; sf.nz = nz_in;
+                    sf.tux = tux_in; sf.tuy = tuy_in; sf.tuz = tuz_in;
+                    sf.sigma_u = su_in; sf.sigma_v = sv_in;
+                    sf.weight = clampf(1.0f / std::max(1e-4f, sigma_z2), 1.0f, 32.0f);
+                    sf.z_bot_hint = zb_eff;
+                    sf.z_top_hint = zt_eff;
+                    sf.attach_kf_id = kf_id;
+                    sf.update_times = 2;
+                    sf.last_frame_id = h->frame_counter;
+                    sf.bad_obs = 0;
+                    sf.pinned = init_mature ? 1 : 0;
+                    sf.cls_id = classify_surfel(sf);
+                    sf.opacity_u8 = 224;
+                    std::memcpy(sf.rgb, rgb_3, 3);
+                    std::memcpy(sf.swatch_2x2, sw_2x2, 12);
+                    h->inactive_surfels.push_back(sf);
+                }
+            }
+            continue;
+        }
+        int li = iw - i_min;
+        int lj = jw - j_min;
 
         float geom_sig = std::sqrt(su_in * sv_in);
         float merge_rad = clampf(0.72f * geom_sig, 0.015f, 0.030f);
@@ -2301,7 +2350,7 @@ MD_API void md_surfel_fuse_observations(
             sf.weight = w_in;
             sf.z_bot_hint = zb_eff;
             sf.z_top_hint = zt_eff;
-            sf.attach_kf_id = (kf_id >= 0) ? kf_id : 0;
+            sf.attach_kf_id = kf_id;
             sf.update_times = init_mature ? 2 : 1;
             sf.last_frame_id = h->frame_counter;
             sf.bad_obs = 0;
@@ -2323,7 +2372,8 @@ MD_API int md_surfel_deform_poses(
     void* handle, int n_poses, const int32_t* kf_ids, const float* poses_xyzyaw_4
 ) {
     auto* h = static_cast<MdSurfelMapHandle*>(handle);
-    if (!kf_ids || !poses_xyzyaw_4 || n_poses <= 0) return 0;
+    if (!h || !kf_ids || !poses_xyzyaw_4 || n_poses <= 0) return 0;
+    std::lock_guard<std::mutex> lk(h->mtx);
 
     struct DeltaTf {
         float ox, oy, oz, nx, ny, nz, c, s;
@@ -2375,8 +2425,824 @@ MD_API int md_surfel_deform_poses(
     };
     apply_pool(h->local_surfels);
     apply_pool(h->inactive_surfels);
-    if (deformed > 0) h->buckets_dirty = true;
+    if (deformed > 0) {
+        const float res = h->res;
+        const float x_min = h->i_min * res, x_max = (h->i_max + 1) * res;
+        const float y_min = h->j_min * res, y_max = (h->j_max + 1) * res;
+
+        size_t lw = 0;
+        for (size_t i = 0; i < h->local_surfels.size(); ++i) {
+            const auto& s = h->local_surfels[i];
+            bool in_win = (s.px >= x_min && s.px <= x_max && s.py >= y_min && s.py <= y_max);
+            if (!in_win) {
+                if (s.update_times >= 2 || s.pinned) {
+                    h->inactive_surfels.push_back(s);
+                }
+                continue;
+            }
+            if (lw != i) h->local_surfels[lw] = s;
+            ++lw;
+        }
+        h->local_surfels.resize(lw);
+
+        if (!h->inactive_surfels.empty()) {
+            size_t iw = 0;
+            for (size_t i = 0; i < h->inactive_surfels.size(); ++i) {
+                const auto& s = h->inactive_surfels[i];
+                bool in_win = (s.px >= x_min && s.px <= x_max && s.py >= y_min && s.py <= y_max);
+                if (in_win && h->local_surfels.size() < kMaxLocalSurfels) {
+                    h->local_surfels.push_back(s);
+                } else {
+                    if (iw != i) h->inactive_surfels[iw] = s;
+                    ++iw;
+                }
+            }
+            h->inactive_surfels.resize(iw);
+            if (h->inactive_surfels.size() > kMaxInactiveSurfels) {
+                size_t excess = h->inactive_surfels.size() - kMaxInactiveSurfels;
+                h->inactive_surfels.erase(h->inactive_surfels.begin(), h->inactive_surfels.begin() + excess);
+            }
+        }
+        h->rebuild_buckets();
+        h->total_deformed_surfels += deformed;
+        h->deform_events += 1;
+    }
     return deformed;
+}
+
+MD_API int md_surfel_find_loop_candidates(
+    void* handle,
+    int cur_kf_id,
+    int min_kf_gap,
+    float radius_m,
+    int n_query_raw,
+    const float* query_raw_14,
+    int max_cands,
+    int32_t* out_kf_ids
+) {
+    auto* h = static_cast<MdSurfelMapHandle*>(handle);
+    if (!h || !out_kf_ids || max_cands <= 0 || cur_kf_id < min_kf_gap) return 0;
+
+    auto is_geom_splat = [](float pz, float nz, float z_bot) -> bool {
+        return (std::fabs(nz) < 0.965f || pz >= 0.012f || z_bot >= 0.055f);
+    };
+
+    double q_sx = 0.0, q_sy = 0.0, q_sz = 0.0;
+    double qa_sx = 0.0, qa_sy = 0.0;
+    int q_cnt = 0, qa_cnt = 0;
+    bool use_raw_q = (n_query_raw > 0 && query_raw_14 != nullptr);
+    if (use_raw_q) {
+        for (int p = 0; p < n_query_raw; ++p) {
+            const float* pf = query_raw_14 + p * 14;
+            qa_sx += pf[0];
+            qa_sy += pf[1];
+            ++qa_cnt;
+            if (!is_geom_splat(pf[2], pf[6], pf[7])) continue;
+            q_sx += pf[0];
+            q_sy += pf[1];
+            q_sz += pf[2];
+            ++q_cnt;
+        }
+    }
+
+    struct KfStat {
+        double sx = 0.0, sy = 0.0, sz = 0.0;
+        int cnt = 0;
+    };
+    std::unordered_map<int32_t, KfStat> kf_stats, all_stats;
+    {
+        std::unique_lock<std::mutex> lk(h->mtx);
+        auto accum_pool = [&](const std::vector<SurfelElement>& pool) {
+            for (const auto& sf : pool) {
+                auto& ak = all_stats[sf.attach_kf_id];
+                ak.sx += sf.px;
+                ak.sy += sf.py;
+                ak.sz += sf.pz;
+                ++ak.cnt;
+                if (!is_geom_splat(sf.pz, sf.nz, sf.z_bot_hint)) continue;
+                auto& ks = kf_stats[sf.attach_kf_id];
+                ks.sx += sf.px;
+                ks.sy += sf.py;
+                ks.sz += sf.pz;
+                ++ks.cnt;
+            }
+        };
+        accum_pool(h->local_surfels);
+        accum_pool(h->inactive_surfels);
+    }
+
+    if (!use_raw_q) {
+        for (int k = std::max(0, cur_kf_id - 1); k <= cur_kf_id; ++k) {
+            auto it = kf_stats.find(k);
+            if (it != kf_stats.end()) {
+                q_sx += it->second.sx;
+                q_sy += it->second.sy;
+                q_sz += it->second.sz;
+                q_cnt += it->second.cnt;
+            }
+            auto ita = all_stats.find(k);
+            if (ita != all_stats.end()) {
+                qa_sx += ita->second.sx;
+                qa_sy += ita->second.sy;
+                qa_cnt += ita->second.cnt;
+            }
+        }
+    }
+    const bool use_geom = (q_cnt >= 6);
+    if (!use_geom && qa_cnt < 6) return 0;
+    const double qx = use_geom ? (q_sx / q_cnt) : (qa_sx / qa_cnt);
+    const double qy = use_geom ? (q_sy / q_cnt) : (qa_sy / qa_cnt);
+    const auto& ref_map = use_geom ? kf_stats : all_stats;
+
+    const int max_old_kf = cur_kf_id - min_kf_gap;
+    struct CandScore {
+        int32_t kf_id;
+        double dist;
+    };
+    std::vector<CandScore> cands;
+    cands.reserve(ref_map.size());
+    for (const auto& kv : ref_map) {
+        if (kv.first < 0 || kv.first > max_old_kf || kv.second.cnt < 6) continue;
+        double cx = kv.second.sx / kv.second.cnt;
+        double cy = kv.second.sy / kv.second.cnt;
+        double dist = std::hypot(cx - qx, cy - qy);
+        if (dist <= static_cast<double>(radius_m)) {
+            cands.push_back({kv.first, dist});
+        }
+    }
+    if (cands.empty()) return 0;
+
+    std::sort(cands.begin(), cands.end(), [](const CandScore& a, const CandScore& b) {
+        if (a.dist != b.dist) return a.dist < b.dist;
+        return a.kf_id < b.kf_id;
+    });
+
+    int written = 0;
+    for (const auto& c : cands) {
+        bool too_close = false;
+        for (int i = 0; i < written; ++i) {
+            if (std::abs(c.kf_id - out_kf_ids[i]) < 3) {
+                too_close = true;
+                break;
+            }
+        }
+        if (too_close) continue;
+        out_kf_ids[written++] = c.kf_id;
+        if (written >= max_cands) break;
+    }
+    return written;
+}
+
+MD_API int md_surfel_icp_align_colored_se2(
+    void* handle,
+    int ref_kf_min, int ref_kf_max,
+    int src_kf_min, int src_kf_max,
+    int n_src_raw, const float* src_raw_14, const uint8_t* src_raw_u8_15,
+    const double* ref_pose_xyth_3,
+    const double* src_pose_xyth_3,
+    float max_corr_dist_m,
+    int max_iters,
+    float photo_weight,
+    float yaw_prior_lam,
+    double* out_rel_pose_3,
+    double* out_sigmas_3,
+    double* out_metrics_4
+) {
+    auto t0 = std::chrono::steady_clock::now();
+    auto* h = static_cast<MdSurfelMapHandle*>(handle);
+    if (!h || !ref_pose_xyth_3 || !src_pose_xyth_3) return 0;
+
+    struct IcpSplat {
+        float px, py, pz, nx, ny, nz, sig_t, prec, r, g, b;
+        int32_t kf_id;
+    };
+    struct ColorSrcSplat {
+        float px, py, pz;
+        float c[3];
+    };
+    struct ColorRefSplat {
+        float px, py, pz;
+        float c[3];
+        float gx[3];
+        float gy[3];
+        float g_norm;
+        int32_t kf_id;
+        bool has_grad;
+    };
+
+    auto is_geom_soft = [](float pz, float nx, float ny, float nz, float z_bot) -> bool {
+        if (!(std::fabs(nz) < 0.965f || pz >= 0.012f || z_bot >= 0.055f)) return false;
+        return (nx * nx + ny * ny) >= 0.04f;
+    };
+    auto is_geom_steep = [](float pz, float nx, float ny, float nz, float z_bot) -> bool {
+        if (!(std::fabs(nz) < 0.90f || pz >= 0.025f || z_bot >= 0.055f)) return false;
+        return (nx * nx + ny * ny) >= 0.16f;
+    };
+    auto is_floor_color = [](float pz, float nz) -> bool {
+        return (std::fabs(nz) >= 0.88f && pz < 0.040f);
+    };
+
+    const bool use_raw_src = (n_src_raw > 0 && src_raw_14 != nullptr);
+    const bool has_src_rgb = (photo_weight > 1e-4f) && ((use_raw_src && src_raw_u8_15 != nullptr) || !use_raw_src);
+    const bool self_excl = (src_kf_min <= src_kf_max) && (ref_kf_min < src_kf_min || ref_kf_max > src_kf_max);
+
+    std::vector<IcpSplat> src_raw, src_fb;
+    std::vector<ColorSrcSplat> src_floor_raw;
+    if (use_raw_src) {
+        src_raw.reserve(std::min(512, n_src_raw));
+        src_fb.reserve(128);
+        if (has_src_rgb) src_floor_raw.reserve(std::min(512, n_src_raw));
+        for (int p = 0; p < n_src_raw; ++p) {
+            const float* pf = src_raw_14 + p * 14;
+            float nx = pf[4], ny = pf[5], nz = pf[6];
+            float nn = std::sqrt(nx * nx + ny * ny + nz * nz);
+            if (nn > 1e-5f) {
+                nx /= nn; ny /= nn; nz /= nn;
+            } else {
+                nx = 0.0f; ny = 0.0f; nz = (pf[2] < 0.055f) ? 1.0f : 0.25f;
+            }
+            float sr = 128.0f, sg = 128.0f, sb = 128.0f;
+            if (src_raw_u8_15) {
+                const uint8_t* pu = src_raw_u8_15 + p * 15;
+                sr = static_cast<float>(pu[0]);
+                sg = static_cast<float>(pu[1]);
+                sb = static_cast<float>(pu[2]);
+            }
+            float hn2 = nx * nx + ny * ny;
+            float st = std::max(0.014f, 1.4f * std::max(pf[9], pf[10]));
+            float prec = clampf(0.0015f / std::max(0.0015f, pf[3]), 0.65f, 1.0f);
+            if (hn2 >= 0.20f && (std::fabs(nz) < 0.90f || pf[2] >= 0.025f || pf[7] >= 0.055f)) {
+                src_raw.push_back({pf[0], pf[1], pf[2], nx, ny, nz, st, prec, sr, sg, sb, src_kf_max});
+            } else if (is_geom_soft(pf[2], nx, ny, nz, pf[7])) {
+                src_fb.push_back({pf[0], pf[1], pf[2], nx, ny, nz, st, prec, sr, sg, sb, src_kf_max});
+            }
+            if (has_src_rgb && is_floor_color(pf[2], nz)) {
+                src_floor_raw.push_back({pf[0], pf[1], pf[2], {sr, sg, sb}});
+            }
+        }
+        if (src_raw.size() < 24 && !src_fb.empty()) {
+            src_raw.insert(src_raw.end(), src_fb.begin(), src_fb.end());
+        }
+        if (src_raw.size() < 6 && (!has_src_rgb || src_floor_raw.size() < 12)) return 0;
+    }
+
+    float sx_min = 1e9f, sx_max = -1e9f, sy_min = 1e9f, sy_max = -1e9f;
+    auto expand_bbox = [&](float x, float y) {
+        if (x < sx_min) sx_min = x;
+        if (x > sx_max) sx_max = x;
+        if (y < sy_min) sy_min = y;
+        if (y > sy_max) sy_max = y;
+    };
+    if (use_raw_src) {
+        for (const auto& sp : src_raw) expand_bbox(sp.px, sp.py);
+        for (const auto& sp : src_floor_raw) expand_bbox(sp.px, sp.py);
+    }
+    const float bbox_pad = max_corr_dist_m + 0.14f;
+
+    std::vector<IcpSplat> ref_raw, ref_fb;
+    std::vector<ColorRefSplat> ref_floor_raw;
+    ref_raw.reserve(1024);
+    ref_fb.reserve(256);
+    if (has_src_rgb) ref_floor_raw.reserve(1024);
+    {
+        std::unique_lock<std::mutex> lk(h->mtx);
+        if (!use_raw_src) {
+            src_raw.reserve(256);
+            src_fb.reserve(128);
+            if (has_src_rgb) src_floor_raw.reserve(256);
+            auto gather_src = [&](const std::vector<SurfelElement>& pool) {
+                for (const auto& sf : pool) {
+                    if (sf.attach_kf_id < src_kf_min || sf.attach_kf_id > src_kf_max) continue;
+                    float st = std::max(0.014f, 1.4f * std::max(sf.sigma_u, sf.sigma_v));
+                    float prec = clampf(sf.weight / 6.0f, 0.70f, 1.0f);
+                    float sr = static_cast<float>(sf.rgb[0]);
+                    float sg = static_cast<float>(sf.rgb[1]);
+                    float sb = static_cast<float>(sf.rgb[2]);
+                    if (is_geom_steep(sf.pz, sf.nx, sf.ny, sf.nz, sf.z_bot_hint)) {
+                        src_raw.push_back({sf.px, sf.py, sf.pz, sf.nx, sf.ny, sf.nz, st, prec, sr, sg, sb, sf.attach_kf_id});
+                    } else if (is_geom_soft(sf.pz, sf.nx, sf.ny, sf.nz, sf.z_bot_hint)) {
+                        src_fb.push_back({sf.px, sf.py, sf.pz, sf.nx, sf.ny, sf.nz, st, prec, sr, sg, sb, sf.attach_kf_id});
+                    }
+                    if (has_src_rgb && is_floor_color(sf.pz, sf.nz)) {
+                        src_floor_raw.push_back({sf.px, sf.py, sf.pz, {sr, sg, sb}});
+                    }
+                }
+            };
+            gather_src(h->local_surfels);
+            gather_src(h->inactive_surfels);
+            if (src_raw.size() < 24 && !src_fb.empty()) {
+                src_raw.insert(src_raw.end(), src_fb.begin(), src_fb.end());
+            }
+            for (const auto& sp : src_raw) expand_bbox(sp.px, sp.py);
+            for (const auto& sp : src_floor_raw) expand_bbox(sp.px, sp.py);
+        }
+        const float rx_lo = sx_min - bbox_pad, rx_hi = sx_max + bbox_pad;
+        const float ry_lo = sy_min - bbox_pad, ry_hi = sy_max + bbox_pad;
+        auto gather_ref = [&](const std::vector<SurfelElement>& pool) {
+            for (const auto& sf : pool) {
+                if (sf.attach_kf_id < ref_kf_min || sf.attach_kf_id > ref_kf_max) continue;
+                if (self_excl && sf.attach_kf_id >= src_kf_min && sf.attach_kf_id <= src_kf_max) continue;
+                if (sf.px < rx_lo || sf.px > rx_hi || sf.py < ry_lo || sf.py > ry_hi) continue;
+                float st = std::max(0.014f, 1.4f * std::max(sf.sigma_u, sf.sigma_v));
+                float prec = clampf(sf.weight / 6.0f, 0.70f, 1.0f);
+                float sr = static_cast<float>(sf.rgb[0]);
+                float sg = static_cast<float>(sf.rgb[1]);
+                float sb = static_cast<float>(sf.rgb[2]);
+                if (is_geom_steep(sf.pz, sf.nx, sf.ny, sf.nz, sf.z_bot_hint)) {
+                    ref_raw.push_back({sf.px, sf.py, sf.pz, sf.nx, sf.ny, sf.nz, st, prec, sr, sg, sb, sf.attach_kf_id});
+                } else if (is_geom_soft(sf.pz, sf.nx, sf.ny, sf.nz, sf.z_bot_hint)) {
+                    ref_fb.push_back({sf.px, sf.py, sf.pz, sf.nx, sf.ny, sf.nz, st, prec, sr, sg, sb, sf.attach_kf_id});
+                }
+                if (has_src_rgb && is_floor_color(sf.pz, sf.nz)) {
+                    ref_floor_raw.push_back({
+                        sf.px, sf.py, sf.pz,
+                        {sr, sg, sb},
+                        {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 0.0f,
+                        sf.attach_kf_id, false
+                    });
+                }
+            }
+        };
+        if (!src_raw.empty() || !src_floor_raw.empty()) {
+            gather_ref(h->local_surfels);
+            gather_ref(h->inactive_surfels);
+        }
+    }
+    if (ref_raw.size() < 24 && !ref_fb.empty()) {
+        ref_raw.insert(ref_raw.end(), ref_fb.begin(), ref_fb.end());
+    }
+
+    std::vector<IcpSplat> ref_pts, src_pts;
+    if (ref_raw.size() > 2048) {
+        ref_pts.reserve(2048);
+        for (size_t i = 0; i < 2048; ++i) ref_pts.push_back(ref_raw[(i * ref_raw.size()) / 2048]);
+    } else {
+        ref_pts.swap(ref_raw);
+    }
+    if (src_raw.size() > 384) {
+        src_pts.reserve(384);
+        for (size_t i = 0; i < 384; ++i) src_pts.push_back(src_raw[(i * src_raw.size()) / 384]);
+    } else {
+        src_pts.swap(src_raw);
+    }
+
+    std::vector<ColorRefSplat> ref_floor_pts;
+    std::vector<ColorSrcSplat> src_floor_pts;
+    if (has_src_rgb) {
+        if (ref_floor_raw.size() > 1536) {
+            ref_floor_pts.reserve(1536);
+            for (size_t i = 0; i < 1536; ++i) ref_floor_pts.push_back(ref_floor_raw[(i * ref_floor_raw.size()) / 1536]);
+        } else {
+            ref_floor_pts.swap(ref_floor_raw);
+        }
+        if (src_floor_raw.size() > 288) {
+            src_floor_pts.reserve(288);
+            for (size_t i = 0; i < 288; ++i) src_floor_pts.push_back(src_floor_raw[(i * src_floor_raw.size()) / 288]);
+        } else {
+            src_floor_pts.swap(src_floor_raw);
+        }
+    }
+
+    const bool has_geom_icp = (ref_pts.size() >= 10 && src_pts.size() >= 6);
+    const bool has_floor_icp = has_src_rgb && (ref_floor_pts.size() >= 16 && src_floor_pts.size() >= 12);
+    if (!has_geom_icp && !has_floor_icp) return 0;
+
+    // 2D spatial hash (5 cm cells, 4096 buckets) over ref_pts and ref_floor_pts
+    constexpr float kHashCell = 0.05f;
+    constexpr int kHashSize = 4096;
+    auto cell_hash = [](int ix, int iy) -> uint32_t {
+        uint32_t hx = static_cast<uint32_t>(ix) * 73856093u;
+        uint32_t hy = static_cast<uint32_t>(iy) * 19349663u;
+        return (hx ^ hy) & 4095u;
+    };
+
+    int head[kHashSize];
+    std::vector<int> next;
+    if (has_geom_icp) {
+        std::fill(head, head + kHashSize, -1);
+        next.assign(ref_pts.size(), -1);
+        for (int i = 0; i < static_cast<int>(ref_pts.size()); ++i) {
+            int ix = floor_div_m(ref_pts[i].px, kHashCell);
+            int iy = floor_div_m(ref_pts[i].py, kHashCell);
+            uint32_t b = cell_hash(ix, iy);
+            next[i] = head[b];
+            head[b] = i;
+        }
+    }
+
+    int f_head[kHashSize];
+    std::vector<int> f_next;
+    int n_floor_grads = 0;
+    if (has_floor_icp) {
+        std::fill(f_head, f_head + kHashSize, -1);
+        f_next.assign(ref_floor_pts.size(), -1);
+        for (int i = 0; i < static_cast<int>(ref_floor_pts.size()); ++i) {
+            int ix = floor_div_m(ref_floor_pts[i].px, kHashCell);
+            int iy = floor_div_m(ref_floor_pts[i].py, kHashCell);
+            uint32_t b = cell_hash(ix, iy);
+            f_next[i] = f_head[b];
+            f_head[b] = i;
+        }
+        // Park-Zhou-Koltun spatial RGB gradient estimation over 5 cm neighbors
+        struct NbRec {
+            float dx, dy;
+            float dc[3];
+            float w;
+        };
+        NbRec nbs[32];
+        for (int i = 0; i < static_cast<int>(ref_floor_pts.size()); ++i) {
+            auto& tp = ref_floor_pts[i];
+            int ix = floor_div_m(tp.px, kHashCell);
+            int iy = floor_div_m(tp.py, kHashCell);
+            double a00 = 0.0, a01 = 0.0, a11 = 0.0;
+            double bx[3] = {0.0, 0.0, 0.0}, by[3] = {0.0, 0.0, 0.0};
+            double cmin[3] = {tp.c[0], tp.c[1], tp.c[2]};
+            double cmax[3] = {tp.c[0], tp.c[1], tp.c[2]};
+            int n_nb = 0;
+            for (int di = -1; di <= 1 && n_nb < 32; ++di) {
+                for (int dj = -1; dj <= 1 && n_nb < 32; ++dj) {
+                    uint32_t b = cell_hash(ix + di, iy + dj);
+                    for (int ji = f_head[b]; ji >= 0 && n_nb < 32; ji = f_next[ji]) {
+                        if (ji == i) continue;
+                        const auto& nb = ref_floor_pts[ji];
+                        if (std::fabs(nb.pz - tp.pz) > 0.025f) continue;
+                        float dx = nb.px - tp.px, dy = nb.py - tp.py;
+                        float d2 = dx * dx + dy * dy;
+                        if (d2 < (0.006f * 0.006f) || d2 > (0.095f * 0.095f)) continue;
+                        float w = std::exp(-0.5f * d2 / (0.045f * 0.045f));
+                        a00 += w * dx * dx;
+                        a01 += w * dx * dy;
+                        a11 += w * dy * dy;
+                        float dc0 = nb.c[0] - tp.c[0];
+                        float dc1 = nb.c[1] - tp.c[1];
+                        float dc2 = nb.c[2] - tp.c[2];
+                        bx[0] += w * dx * dc0; by[0] += w * dy * dc0;
+                        bx[1] += w * dx * dc1; by[1] += w * dy * dc1;
+                        bx[2] += w * dx * dc2; by[2] += w * dy * dc2;
+                        for (int ch = 0; ch < 3; ++ch) {
+                            if (nb.c[ch] < cmin[ch]) cmin[ch] = nb.c[ch];
+                            if (nb.c[ch] > cmax[ch]) cmax[ch] = nb.c[ch];
+                        }
+                        nbs[n_nb++] = {dx, dy, {dc0, dc1, dc2}, w};
+                    }
+                }
+            }
+            double tr = a00 + a11;
+            double det = a00 * a11 - a01 * a01;
+            if (n_nb >= 3 && det > 1e-8 && (det / std::max(1e-9, tr * tr)) > 0.03) {
+                double inv_d = 1.0 / det;
+                double g2_sum = 0.0;
+                for (int ch = 0; ch < 3; ++ch) {
+                    double gx = (a11 * bx[ch] - a01 * by[ch]) * inv_d;
+                    double gy = (-a01 * bx[ch] + a00 * by[ch]) * inv_d;
+                    double gn = std::hypot(gx, gy);
+                    if (gn > 1600.0) {
+                        double sc = 1600.0 / gn;
+                        gx *= sc;
+                        gy *= sc;
+                    }
+                    tp.gx[ch] = static_cast<float>(gx);
+                    tp.gy[ch] = static_cast<float>(gy);
+                    g2_sum += gx * gx + gy * gy;
+                }
+                tp.g_norm = static_cast<float>(std::sqrt(g2_sum / 3.0));
+                double wsum = 0.0, sse = 0.0;
+                for (int k = 0; k < n_nb; ++k) {
+                    wsum += nbs[k].w;
+                    for (int ch = 0; ch < 3; ++ch) {
+                        double err = nbs[k].dc[ch] - (tp.gx[ch] * nbs[k].dx + tp.gy[ch] * nbs[k].dy);
+                        sse += nbs[k].w * err * err;
+                    }
+                }
+                double fit_rmse = std::sqrt(sse / std::max(1e-6, 3.0 * wsum));
+                double span_max = std::max({cmax[0] - cmin[0], cmax[1] - cmin[1], cmax[2] - cmin[2]});
+                if (tp.g_norm >= 90.0f && fit_rmse <= std::max(24.0, 0.45 * span_max)) {
+                    tp.has_grad = true;
+                    ++n_floor_grads;
+                }
+            }
+        }
+    }
+    const bool use_floor_photo = has_floor_icp && (n_floor_grads >= 12);
+    if (!has_geom_icp && !use_floor_photo) return 0;
+
+    const double xs0 = src_pose_xyth_3[0], ys0 = src_pose_xyth_3[1], ths0 = src_pose_xyth_3[2];
+    double dx_w = 0.0, dy_w = 0.0, dth = 0.0;
+    const int iters = clampi(max_iters, 1, 12);
+    const double yaw_lam = (yaw_prior_lam > 1.0f) ? static_cast<double>(yaw_prior_lam) : 15.0;
+    const double lam[3] = {12.0, 12.0, yaw_lam};
+
+    double H_icp[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    double H_reg[6] = {lam[0], 0.0, 0.0, lam[1], 0.0, lam[2]};
+    double b_off[3] = {0.0, 0.0, 0.0};
+    int final_geom_inliers = 0, final_color_inliers = 0;
+    double final_geom_sq = 0.0, final_color_sq = 0.0;
+    std::unordered_map<int32_t, double> kf_w;
+    kf_w.reserve(32);
+
+    for (int it = 0; it < iters; ++it) {
+        float r_search = (it < 2) ? max_corr_dist_m
+                       : ((it < 5) ? std::max(0.050f, 0.55f * max_corr_dist_m)
+                                   : std::max(0.030f, 0.32f * max_corr_dist_m));
+        float r2_max = r_search * r_search;
+        float z_gate = std::max(0.05f, 0.50f * r_search);
+        int cr = static_cast<int>(std::ceil(r_search / kHashCell));
+
+        double c = std::cos(dth), s = std::sin(dth);
+        std::fill(H_icp, H_icp + 6, 0.0);
+        double g_icp[3] = {0.0, 0.0, 0.0};
+        int geom_inliers = 0, color_inliers = 0;
+        double geom_sq = 0.0, color_sq = 0.0;
+        double dc_sum[3] = {0.0, 0.0, 0.0}, w_dc_sum = 0.0;
+        kf_w.clear();
+
+        if (has_geom_icp) {
+            for (const auto& sp : src_pts) {
+                double rx = static_cast<double>(sp.px) - xs0;
+                double ry = static_cast<double>(sp.py) - ys0;
+                float qx = static_cast<float>(xs0 + dx_w + c * rx - s * ry);
+                float qy = static_cast<float>(ys0 + dy_w + s * rx + c * ry);
+                float qz = sp.pz;
+                float qnx = static_cast<float>(c * sp.nx - s * sp.ny);
+                float qny = static_cast<float>(s * sp.nx + c * sp.ny);
+                float qnz = sp.nz;
+
+                int cix = floor_div_m(qx, kHashCell);
+                int ciy = floor_div_m(qy, kHashCell);
+                int best_ti = -1;
+                float best_d2 = r2_max;
+
+                for (int di = -cr; di <= cr; ++di) {
+                    for (int dj = -cr; dj <= cr; ++dj) {
+                        uint32_t b = cell_hash(cix + di, ciy + dj);
+                        for (int ti = head[b]; ti >= 0; ti = next[ti]) {
+                            const auto& tp = ref_pts[ti];
+                            if (std::fabs(tp.pz - qz) > z_gate) continue;
+                            if (tp.nx * qnx + tp.ny * qny + tp.nz * qnz < 0.72f) continue;
+                            float dx = qx - tp.px, dy = qy - tp.py, dz = qz - tp.pz;
+                            float d2 = dx * dx + dy * dy + dz * dz;
+                            if (d2 < best_d2) {
+                                best_d2 = d2;
+                                best_ti = ti;
+                            }
+                        }
+                    }
+                }
+                if (best_ti < 0) continue;
+
+                const auto& tp = ref_pts[best_ti];
+                double qvx = static_cast<double>(qx) - tp.px;
+                double qvy = static_cast<double>(qy) - tp.py;
+                double qvz = static_cast<double>(qz) - tp.pz;
+
+                double nsx = static_cast<double>(tp.nx) + qnx;
+                double nsy = static_cast<double>(tp.ny) + qny;
+                double nsz = static_cast<double>(tp.nz) + qnz;
+                double nn = std::sqrt(nsx * nsx + nsy * nsy + nsz * nsz);
+                if (nn > 1e-4) {
+                    nsx /= nn; nsy /= nn; nsz /= nn;
+                } else {
+                    nsx = tp.nx; nsy = tp.ny; nsz = tp.nz; nn = 1.0;
+                }
+                double e = nsx * qvx + nsy * qvy + nsz * qvz;
+                double d_tan2 = std::max(0.0, static_cast<double>(best_d2) - e * e);
+                double w_tan = std::exp(-0.5 * d_tan2 / (static_cast<double>(tp.sig_t) * static_cast<double>(tp.sig_t)));
+                double ae = std::fabs(e);
+                double w_hub = (ae <= 0.012) ? 1.0 : (0.012 / ae);
+                double w_col = 1.0;
+                if (has_src_rgb) {
+                    float cdiff = std::fabs(sp.r - tp.r) + std::fabs(sp.g - tp.g) + std::fabs(sp.b - tp.b);
+                    if (cdiff > 180.0f) w_col = 0.25;
+                }
+                double w = 4444.0 * w_tan * w_hub * w_col;
+
+                double J[3] = {
+                    nsx,
+                    nsy,
+                    nsx * (-s * rx - c * ry) + nsy * (c * rx - s * ry)
+                        + (qvx * (-static_cast<double>(qny)) + qvy * static_cast<double>(qnx)) / std::max(1.0, nn)
+                };
+                H_icp[0] += w * J[0] * J[0];
+                H_icp[1] += w * J[0] * J[1];
+                H_icp[2] += w * J[0] * J[2];
+                H_icp[3] += w * J[1] * J[1];
+                H_icp[4] += w * J[1] * J[2];
+                H_icp[5] += w * J[2] * J[2];
+                g_icp[0] += w * J[0] * e;
+                g_icp[1] += w * J[1] * e;
+                g_icp[2] += w * J[2] * e;
+                geom_sq += e * e;
+                kf_w[tp.kf_id] += w;
+                ++geom_inliers;
+            }
+        }
+
+        if (use_floor_photo) {
+            float rf_search = std::min(r_search, (it < 2) ? 0.14f : ((it < 5) ? 0.085f : 0.050f));
+            float rf2_max = rf_search * rf_search;
+            int crf = static_cast<int>(std::ceil(rf_search / kHashCell));
+            double base_wc = static_cast<double>(photo_weight) / (3.0 * 20.0 * 20.0);
+
+            for (const auto& sp : src_floor_pts) {
+                double rx = static_cast<double>(sp.px) - xs0;
+                double ry = static_cast<double>(sp.py) - ys0;
+                float qx = static_cast<float>(xs0 + dx_w + c * rx - s * ry);
+                float qy = static_cast<float>(ys0 + dy_w + s * rx + c * ry);
+                float qz = sp.pz;
+
+                int cix = floor_div_m(qx, kHashCell);
+                int ciy = floor_div_m(qy, kHashCell);
+                int best_ti = -1;
+                float best_d2 = rf2_max;
+
+                for (int di = -crf; di <= crf; ++di) {
+                    for (int dj = -crf; dj <= crf; ++dj) {
+                        uint32_t b = cell_hash(cix + di, ciy + dj);
+                        for (int ti = f_head[b]; ti >= 0; ti = f_next[ti]) {
+                            const auto& tp = ref_floor_pts[ti];
+                            if (!tp.has_grad) continue;
+                            if (std::fabs(tp.pz - qz) > 0.035f) continue;
+                            float dx = qx - tp.px, dy = qy - tp.py;
+                            float d2 = dx * dx + dy * dy;
+                            if (d2 < best_d2) {
+                                best_d2 = d2;
+                                best_ti = ti;
+                            }
+                        }
+                    }
+                }
+                if (best_ti < 0) continue;
+
+                const auto& tp = ref_floor_pts[best_ti];
+                double qvx = static_cast<double>(qx) - tp.px;
+                double qvy = static_cast<double>(qy) - tp.py;
+                double w_sp = std::exp(-0.5 * (qvx * qvx + qvy * qvy) / (0.045 * 0.045));
+                double jx_th = -s * rx - c * ry;
+                double jy_th =  c * rx - s * ry;
+                double lum_res = 0.0;
+                double w_fl_tot = 0.0;
+
+                for (int ch = 0; ch < 3; ++ch) {
+                    double gx = tp.gx[ch], gy = tp.gy[ch];
+                    double c_pred = static_cast<double>(tp.c[ch]) + gx * qvx + gy * qvy;
+                    double ec = c_pred - (static_cast<double>(sp.c[ch]) + b_off[ch]);
+                    double aec = std::fabs(ec);
+                    double w_hub = (aec <= 20.0) ? 1.0 : (20.0 / aec);
+                    double wc = base_wc * w_sp * w_hub;
+                    double Jc[3] = {gx, gy, gx * jx_th + gy * jy_th};
+                    H_icp[0] += wc * Jc[0] * Jc[0];
+                    H_icp[1] += wc * Jc[0] * Jc[1];
+                    H_icp[2] += wc * Jc[0] * Jc[2];
+                    H_icp[3] += wc * Jc[1] * Jc[1];
+                    H_icp[4] += wc * Jc[1] * Jc[2];
+                    H_icp[5] += wc * Jc[2] * Jc[2];
+                    g_icp[0] += wc * Jc[0] * ec;
+                    g_icp[1] += wc * Jc[1] * ec;
+                    g_icp[2] += wc * Jc[2] * ec;
+                    dc_sum[ch] += w_sp * w_hub * (c_pred - sp.c[ch]);
+                    lum_res += ec;
+                    w_fl_tot += wc * (gx * gx + gy * gy) * 1e-4;
+                }
+                w_dc_sum += w_sp;
+                double e_eq = clampd((lum_res / 3.0) / std::max(250.0, static_cast<double>(tp.g_norm)), -0.06, 0.06);
+                color_sq += e_eq * e_eq;
+                kf_w[tp.kf_id] += std::max(0.5, w_fl_tot);
+                ++color_inliers;
+            }
+            if (w_dc_sum > 2.0) {
+                double denom = w_dc_sum + 2.0;
+                for (int ch = 0; ch < 3; ++ch) {
+                    b_off[ch] = clampd(dc_sum[ch] / denom, -15.0, 15.0);
+                }
+            }
+        }
+
+        if (geom_inliers + color_inliers < 8) return 0;
+
+        H_reg[0] = H_icp[0] + lam[0];
+        H_reg[1] = H_icp[1];
+        H_reg[2] = H_icp[2];
+        H_reg[3] = H_icp[3] + lam[1];
+        H_reg[4] = H_icp[4];
+        H_reg[5] = H_icp[5] + lam[2];
+        double rhs[3] = {
+            -(g_icp[0] + lam[0] * dx_w),
+            -(g_icp[1] + lam[1] * dy_w),
+            -(g_icp[2] + lam[2] * dth)
+        };
+        double step[3] = {0.0, 0.0, 0.0};
+        if (!solve_sym3x3(H_reg, rhs, step)) return 0;
+
+        step[0] = clampd(step[0], -0.08, 0.08);
+        step[1] = clampd(step[1], -0.08, 0.08);
+        step[2] = clampd(step[2], -0.12, 0.12);
+        dx_w += step[0];
+        dy_w += step[1];
+        dth = wrap_angle_d(dth + step[2]);
+
+        final_geom_inliers = geom_inliers;
+        final_color_inliers = color_inliers;
+        final_geom_sq = geom_sq;
+        final_color_sq = color_sq;
+        if (std::max({std::fabs(step[0]), std::fabs(step[1]), std::fabs(step[2])}) < 8e-5 && it >= 2) {
+            break;
+        }
+    }
+
+    const int final_inliers = final_geom_inliers + final_color_inliers;
+    double rmse = (final_geom_inliers >= 10)
+        ? std::sqrt(final_geom_sq / final_geom_inliers)
+        : std::sqrt((final_geom_sq + final_color_sq) / std::max(1, final_inliers));
+    double trace_xy = H_icp[0] + H_icp[3];
+    if (final_inliers < 10 || (final_geom_inliers < 6 && final_color_inliers < 14) ||
+        rmse > 0.036 || trace_xy < 20.0 ||
+        std::hypot(dx_w, dy_w) > static_cast<double>(max_corr_dist_m) * 1.30 ||
+        std::fabs(dth) > 0.38) {
+        return 0;
+    }
+
+    double xs_new = xs0 + dx_w;
+    double ys_new = ys0 + dy_w;
+    double ths_new = wrap_angle_d(ths0 + dth);
+
+    double xr = ref_pose_xyth_3[0], yr = ref_pose_xyth_3[1], thr = ref_pose_xyth_3[2];
+    double cr_r = std::cos(thr), sr_r = std::sin(thr);
+    double dx_r = xs_new - xr, dy_r = ys_new - yr;
+    if (out_rel_pose_3) {
+        out_rel_pose_3[0] = cr_r * dx_r + sr_r * dy_r;
+        out_rel_pose_3[1] = -sr_r * dx_r + cr_r * dy_r;
+        out_rel_pose_3[2] = wrap_angle_d(ths_new - thr);
+    }
+
+    if (out_sigmas_3) {
+        double s2_post = clampd((rmse * rmse) / (0.015 * 0.015), 0.20, 6.0);
+        // Compute pure Fisher information covariance with light prior so yaw damping does not fake tight yaw sigmas
+        double h00 = H_icp[0] + 12.0, h01 = H_icp[1], h02 = H_icp[2];
+        double h11 = H_icp[3] + 12.0, h12 = H_icp[4], h22 = H_icp[5] + 200.0;
+        double c00 = h11 * h22 - h12 * h12;
+        double c01 = h02 * h12 - h01 * h22;
+        double c02 = h01 * h12 - h02 * h11;
+        double det = h00 * c00 + h01 * c01 + h02 * c02;
+        if (std::fabs(det) > 1e-9) {
+            double inv_det = s2_post / det;
+            double c11 = h00 * h22 - h02 * h02;
+            double c22 = h00 * h11 - h01 * h01;
+            double cov00 = c00 * inv_det, cov01 = c01 * inv_det, cov11 = c11 * inv_det, cov22 = c22 * inv_det;
+            double var_rx = std::max(1e-7, cr_r * cr_r * cov00 + 2.0 * cr_r * sr_r * cov01 + sr_r * sr_r * cov11);
+            double var_ry = std::max(1e-7, sr_r * sr_r * cov00 - 2.0 * cr_r * sr_r * cov01 + cr_r * cr_r * cov11);
+            double var_th = std::max(1e-7, cov22);
+            out_sigmas_3[0] = clampd(std::sqrt(var_rx), 0.0035, 0.055);
+            out_sigmas_3[1] = clampd(std::sqrt(var_ry), 0.0035, 0.055);
+            out_sigmas_3[2] = clampd(std::sqrt(var_th), 0.003, 0.070);
+        } else {
+            out_sigmas_3[0] = 0.025;
+            out_sigmas_3[1] = 0.025;
+            out_sigmas_3[2] = 0.035;
+        }
+    }
+
+    auto t1 = std::chrono::steady_clock::now();
+    double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    if (out_metrics_4) {
+        out_metrics_4[0] = static_cast<double>(final_inliers);
+        out_metrics_4[1] = rmse;
+        out_metrics_4[2] = trace_xy;
+        out_metrics_4[3] = elapsed_ms;
+    }
+    int best_kf = std::max(0, ref_kf_max);
+    double best_kw = -1.0;
+    for (const auto& kv : kf_w) {
+        if (kv.first >= 0 && kv.second > best_kw) {
+            best_kw = kv.second;
+            best_kf = kv.first;
+        }
+    }
+    return best_kf + 1;
+}
+
+MD_API int md_surfel_icp_align_se2(
+    void* handle,
+    int ref_kf_min, int ref_kf_max,
+    int src_kf_min, int src_kf_max,
+    int n_src_raw, const float* src_raw_14,
+    const double* ref_pose_xyth_3,
+    const double* src_pose_xyth_3,
+    float max_corr_dist_m,
+    int max_iters,
+    double* out_rel_pose_3,
+    double* out_sigmas_3,
+    double* out_metrics_4
+) {
+    return md_surfel_icp_align_colored_se2(
+        handle,
+        ref_kf_min, ref_kf_max,
+        src_kf_min, src_kf_max,
+        n_src_raw, src_raw_14, nullptr,
+        ref_pose_xyth_3, src_pose_xyth_3,
+        max_corr_dist_m, max_iters,
+        0.0f, 15.0f,
+        out_rel_pose_3, out_sigmas_3, out_metrics_4
+    );
 }
 
 MD_API void md_surfel_stamp_dynamic(
@@ -2385,6 +3251,8 @@ MD_API void md_surfel_stamp_dynamic(
     int n_tracks, const float* tracks_5
 ) {
     auto* h = static_cast<MdSurfelMapHandle*>(handle);
+    if (!h) return;
+    std::lock_guard<std::mutex> lk(h->mtx);
     const int n = h->n;
     const float res = h->res;
     const int i_min = h->i_min, i_max = h->i_max, j_min = h->j_min, j_max = h->j_max;
@@ -2456,6 +3324,8 @@ MD_API void md_surfel_stamp_dynamic(
 
 MD_API void md_surfel_stamp_map3_bump(void* handle, float hit_x, float hit_y, float hit_z) {
     auto* h = static_cast<MdSurfelMapHandle*>(handle);
+    if (!h) return;
+    std::lock_guard<std::mutex> lk(h->mtx);
     const int n = h->n;
     const float res = h->res;
     float hz = std::max(0.10f, hit_z);
@@ -2479,6 +3349,8 @@ MD_API void md_surfel_stamp_map3_bump(void* handle, float hit_x, float hit_y, fl
 
 MD_API int md_surfel_pop_map3_unres(void* handle, float threshold, int max_out, float* out_xyz_unres_4, int clear_after) {
     auto* h = static_cast<MdSurfelMapHandle*>(handle);
+    if (!h) return 0;
+    std::lock_guard<std::mutex> lk(h->mtx);
     const float res = h->res;
     int cnt = 0;
     for (int idx = 0; idx < h->n2; ++idx) {
@@ -2504,6 +3376,8 @@ MD_API int md_surfel_pop_map3_unres(void* handle, float threshold, int max_out, 
 
 MD_API void md_surfel_query_local(void* handle, float qx, float qy, float radius_m, float* out_info_4) {
     auto* h = static_cast<MdSurfelMapHandle*>(handle);
+    if (!h) return;
+    std::lock_guard<std::mutex> lk(h->mtx);
     if (h->buckets_dirty) h->rebuild_buckets();
     const int n = h->n;
     const float res = h->res;
@@ -2549,6 +3423,8 @@ MD_API void md_surfel_splat_and_plan(
     float* out_metrics_4
 ) {
     auto* h = static_cast<MdSurfelMapHandle*>(handle);
+    if (!h) return;
+    std::lock_guard<std::mutex> lk(h->mtx);
     const int n = h->n;
     const int n2 = h->n2;
     const float res = h->res;
@@ -2600,7 +3476,7 @@ MD_API void md_surfel_splat_and_plan(
     auto proj_cam_full = [&](float xw, float yw, float zw, float& uo, float& vo, double& xc_o, double& yc_o, double& d_o) -> bool {
         double rx = xw - cx0, ry = yw - cy0, rz = zw - cz0;
         double d = -(r20 * rx + r21 * ry + r22 * rz);
-        if (d < 0.14 || d > 1.85) return false;
+        if (d < 0.14 || d > 2.85) return false;
         double px = r00 * rx + r01 * ry + r02 * rz;
         double py = r10 * rx + r11 * ry + r12 * rz;
         double u = 80.0 + fx_160 * (px / d);
@@ -3235,6 +4111,8 @@ MD_API void md_surfel_get_plan_buffers(
     int* out_surfel_cls_5
 ) {
     auto* h = static_cast<MdSurfelMapHandle*>(handle);
+    if (!h) return;
+    std::lock_guard<std::mutex> lk(h->mtx);
     if (!h->world_surfels_f32.empty() && out_world_surfels_f32_15)
         std::memcpy(out_world_surfels_f32_15, h->world_surfels_f32.data(), h->world_surfels_f32.size() * sizeof(float));
     if (!h->world_surfels_u8.empty() && out_world_surfels_u8_19)
@@ -3267,6 +4145,8 @@ MD_API void md_surfel_get_export_counts_and_buffers(
     float* out_dyn_f32_7, float* out_obs3_f32_4
 ) {
     auto* h = static_cast<MdSurfelMapHandle*>(handle);
+    if (!h) return;
+    std::lock_guard<std::mutex> lk(h->mtx);
     if (out_counts_8) {
         int cls_cnt[5] = {0, 0, 0, 0, 0};
         size_t nc = h->active_cells_u8.size() / 3;

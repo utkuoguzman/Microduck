@@ -57,7 +57,7 @@ for p in (SRC_DIR, RUNTIME_PY_DIR):
 import policy as xgo_policy_mod
 import fast_loop_ctypes as fl
 from xgoduck_sim_and_hil import DualBackendPolicy, MuJoCoXgoDuckBridge
-from gtsam_slam import Pose2, microduck_foot_fk_3d, wrap_angle
+from gtsam_slam import MicroduckGtsamSLAM, Pose2, microduck_foot_fk_3d, wrap_angle
 from policy_zoo import POLICY_ZOO
 from yolo26_microduck_multitask import (
     SeparatePerceptionDesktopWindows,
@@ -1342,9 +1342,11 @@ def run_experiment() -> dict:
             if i % 2 == 1:
                 ctrl.step()
 
-        # Reset SLAM origin
+        # Reset SLAM origin with true initial trunk pose
         gx0, gy0 = float(bridge.data.qpos[0]), float(bridge.data.qpos[1])
-        bridge.slam.reset(Pose2(gx0, gy0, 0.0))
+        gw0, gqx0, gqy0, gqz0 = bridge.data.qpos[3:7]
+        gyaw0 = math.atan2(2.0 * (gw0 * gqz0 + gqx0 * gqy0), 1.0 - 2.0 * (gqy0 * gqy0 + gqz0 * gqz0))
+        bridge.slam.reset(Pose2(gx0, gy0, gyaw0))
 
         keyframes_data = []
         gt_traj = []
@@ -1352,8 +1354,6 @@ def run_experiment() -> dict:
         dmvio_gp_traj = []
 
         # Cumulative state for Baseline DM-VIO vs. DM-VIO + WNOA GP-SE(3) (Zero-Cheat Gauss-Newton State)
-        gw0, gqx0, gqy0, gqz0 = bridge.data.qpos[3:7]
-        gyaw0 = math.atan2(2.0 * (gw0 * gqz0 + gqx0 * gqy0), 1.0 - 2.0 * (gqy0 * gqy0 + gqz0 * gqz0))
         base_pose = Pose2(gx0, gy0, gyaw0)
         gp_pose = Pose2(gx0, gy0, gyaw0)
         prev_gt = Pose2(gx0, gy0, gyaw0)
@@ -1374,6 +1374,8 @@ def run_experiment() -> dict:
         last_sem_mask_batch = None
         yolo26_mt = YOLO26MicroduckMultiTask()
         ring_map = ToroidalElevationRingMap25D()
+        surfel_slam = MicroduckGtsamSLAM(landmarks={})
+        surfel_slam.reset(Pose2(gx0, gy0, gyaw0))
 
         rng = np.random.default_rng(42)
         total_keyframes = 24
@@ -1388,6 +1390,7 @@ def run_experiment() -> dict:
             sub_cam_yaws = []
             imu_dtheta_accum = 0.0
             dp_fk_world_accum = np.zeros(2, dtype=np.float64)
+            max_fk_tick_speed_mps = 0.0
             contact_switched = False
             for tick in range(ticks_per_kf):
                 t_sim = float(bridge.data.time)
@@ -1450,6 +1453,7 @@ def run_experiment() -> dict:
                     contact_switched = True
                     prev_left_stance = left_stance
                 dp_tick_w = -(fL_w[:2] - prev_fL_w[:2]) if left_stance else -(fR_w[:2] - prev_fR_w[:2])
+                max_fk_tick_speed_mps = max(max_fk_tick_speed_mps, float(math.hypot(float(dp_tick_w[0]), float(dp_tick_w[1]))) * 100.0)
                 dp_fk_world_accum += dp_tick_w
                 prev_fL_w, prev_fR_w = fL_w, fR_w
 
@@ -1621,22 +1625,60 @@ def run_experiment() -> dict:
                 if bridge.model.nmocap > 0
                 else (0.85, -0.70)
             )
+            # Zero-cheat Stage 3 camera extrinsics on predicted SLAM pose (using only internal trunk-to-head kinematics)
+            slip_mult = 1.0 + 30.0 * max(0.0, max_fk_tick_speed_mps - 0.65)
+            kf_odom_sigmas = (0.030 * slip_mult, 0.030 * slip_mult, 0.0035)
+            slam_prior_pose = (
+                Pose2(gx0, gy0, gyaw0)
+                if kf_idx == 0
+                else surfel_slam.predict_next_pose(gn_out["d_gp"], is_slip=(slip_mult > 1.2))
+            )
+            c_gt, s_gt = math.cos(gyaw), math.sin(gyaw)
+            rel_cx, rel_cy = float(cam_xpos[0]) - gx, float(cam_xpos[1]) - gy
+            cam_body_x = c_gt * rel_cx + s_gt * rel_cy
+            cam_body_y = -s_gt * rel_cx + c_gt * rel_cy
+            cam_body_z = float(cam_xpos[2])
+            R_gt_z_inv = np.array([[c_gt, s_gt, 0.0], [-s_gt, c_gt, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+            R_cam_body = R_gt_z_inv @ cam_xmat
+            c_sp, s_sp = math.cos(slam_prior_pose.theta), math.sin(slam_prior_pose.theta)
+            R_sp_z = np.array([[c_sp, -s_sp, 0.0], [s_sp, c_sp, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+            cam_xpos_slam = np.array([
+                slam_prior_pose.x + c_sp * cam_body_x - s_sp * cam_body_y,
+                slam_prior_pose.y + s_sp * cam_body_x + c_sp * cam_body_y,
+                cam_body_z,
+            ], dtype=np.float64)
+            cam_xmat_slam = R_sp_z @ R_cam_body
+
+            # Re-unproject VIO patch world coords strictly from Stage 3 SLAM camera pose & 5mm depth origin (zero GT!)
+            cam_xpos_slam_depth = cam_xpos_slam - 0.005 * cam_xmat_slam[:, 2]
+            vio_patches_slam = []
+            for _vp in patches_json:
+                _u = float(_vp["u"])
+                _v = float(_vp["v"])
+                _dm = float(_vp["d_m"])
+                _rc = np.array([(_u - 80.0) / fx_cam * _dm, -(_v - 60.0) / fy_cam * _dm, -_dm], dtype=np.float64)
+                _pw = cam_xpos_slam_depth + cam_xmat_slam @ _rc
+                _vp2 = dict(_vp)
+                _vp2["xyz"] = [float(_pw[0]), float(_pw[1]), float(_pw[2])]
+                vio_patches_slam.append(_vp2)
+
+            cur_gt = Pose2(gx, gy, gyaw)
             yolo26_flame = run_yolo26_flame_step(
                 model=yolo26_mt,
                 ring_map=ring_map,
                 rgb_160=clean_rgb,
                 prev_gray_160=host_gray_for_gn,
                 curr_gray_160=clean_gray,
-                vio_patches=patches_json,
-                cam_xpos=cam_xpos,
-                cam_xmat=cam_xmat,
+                vio_patches=vio_patches_slam,
+                cam_xpos=cam_xpos_slam,
+                cam_xmat=cam_xmat_slam,
                 fx_160=fx_cam,
                 fy_160=fy_cam,
                 cam_pitch_rad=(-0.45 if ring_map.imprint_state.get("mode") == "LOOKING_UP_POSE_CHECK" else (gpitch + neck_pitch_rad_now)),
                 omega_cam_yaw_rad_s=omega_cam_gp_est,
                 v_cam_forward_m_s=float(vel_gp_state[0]),
                 v_cam_lat_m_s=float(vel_gp_state[1]),
-                duck_xy=(gp_pose.x, gp_pose.y),
+                duck_xy=(slam_prior_pose.x, slam_prior_pose.y),
                 goal_xy=goal_xy_sim,
                 dt_s=(0.42 if kf_idx >= 14 else dt_kf),
                 render_windows=False,
@@ -1645,18 +1687,26 @@ def run_experiment() -> dict:
                 stranger_world_xyz=(0.68, -0.46, 0.22),
                 optical_depth_120x160=depth_img,
                 tof_range_m=tof_range_m,
+                kf_id=kf_idx,
+                duck_body_yaw_rad=slam_prior_pose.theta,
+                gtsam_slam=surfel_slam,
+                odom_delta_se2=(None if kf_idx == 0 else gn_out["d_gp"]),
+                odom_sigmas=kf_odom_sigmas,
+                gt_pose_for_eval_only=cur_gt,
+                depth_origin_z_offset_m=0.005,
             )
             if yolo26_flame.get("sem_tag_grid") is not None:
                 last_sem_mask_batch = np.asarray(yolo26_flame["sem_tag_grid"], dtype=np.uint8)
 
             # Ground truth is ONLY evaluated here to compute ATE RMSE!
-            cur_gt = Pose2(gx, gy, gyaw)
             gt_traj.append([round(cur_gt.x, 4), round(cur_gt.y, 4), round(gz, 4), round(cur_gt.theta, 4), round(cam_yaw, 4)])
             dmvio_only_traj.append([round(base_pose.x, 4), round(base_pose.y, 4), round(gz, 4), round(base_pose.theta, 4)])
             dmvio_gp_traj.append([round(gp_pose.x, 4), round(gp_pose.y, 4), round(gz, 4), round(gp_pose.theta, 4)])
 
             ate_base = math.hypot(base_pose.x - cur_gt.x, base_pose.y - cur_gt.y)
             ate_gp = math.hypot(gp_pose.x - cur_gt.x, gp_pose.y - cur_gt.y)
+            cam_xpos_kf = yolo26_flame.get("slam_cam_xpos", cam_xpos_slam)
+            cam_xmat_kf = yolo26_flame.get("slam_cam_xmat", np.asarray(cam_xmat_slam).reshape(9))
 
             rm_strip = yolo26_flame.get("ring_map", {})
             for _sf in rm_strip.get("world_surfels", []):
@@ -1674,8 +1724,8 @@ def run_experiment() -> dict:
                 "roll_deg": round(math.degrees(groll), 1),
                 "left_contact": bool(prev_left_stance),
                 "right_contact": bool(not prev_left_stance),
-                "cam_xpos": [round(float(v), 4) for v in cam_xpos],
-                "cam_xmat": [round(float(v), 5) for v in np.asarray(cam_xmat).reshape(9)],
+                "cam_xpos": [round(float(v), 4) for v in cam_xpos_kf],
+                "cam_xmat": [round(float(v), 5) for v in np.asarray(cam_xmat_kf).reshape(9)],
                 "fx_160": round(float(fx_cam), 2),
                 "fy_160": round(float(fy_cam), 2),
                 "scale_base": round(scale_dmvio_only, 3),
@@ -1701,8 +1751,24 @@ def run_experiment() -> dict:
             prev_time = t_now
 
         # Compute summary metrics across all 24 keyframes
+        gtsam_icp_traj = []
+        for idx_kf in range(len(keyframes_data)):
+            p_g = surfel_slam.optimized_poses[idx_kf] if idx_kf < len(surfel_slam.optimized_poses) else gp_pose
+            gtsam_icp_traj.append([round(p_g.x, 4), round(p_g.y, 4), round(gt_traj[idx_kf][2], 4), round(p_g.theta, 4)])
+            keyframes_data[idx_kf]["ate_m_gtsam"] = round(
+                math.hypot(p_g.x - gt_traj[idx_kf][0], p_g.y - gt_traj[idx_kf][1]), 4
+            )
+        slam_m = surfel_slam.compute_metrics()
+        icp_times = [float(k["yolo26_flame"].get("gtsam_surfel_slam", {}).get("last_icp_ms", 0.0)) for k in keyframes_data]
+        solve_times = [float(k["yolo26_flame"].get("gtsam_surfel_slam", {}).get("last_solve_ms", 0.0)) for k in keyframes_data]
+        deform_times = [float(k["yolo26_flame"].get("gtsam_surfel_slam", {}).get("last_deform_ms", 0.0)) for k in keyframes_data]
+        mean_icp_ms = float(np.mean(icp_times)) if icp_times else 0.0
+        mean_solve_ms = float(np.mean(solve_times)) if solve_times else 0.0
+        mean_deform_ms = float(np.mean(deform_times)) if deform_times else 0.0
+
         ate_base_rmse = float(np.sqrt(np.mean([k["ate_m_base"] ** 2 for k in keyframes_data])))
         ate_gp_rmse = float(np.sqrt(np.mean([k["ate_m_gp"] ** 2 for k in keyframes_data])))
+        ate_gtsam_rmse = float(np.sqrt(np.mean([k["ate_m_gtsam"] ** 2 for k in keyframes_data])))
         photo_base_mean = float(np.mean([k["photo_rmse_base"] for k in keyframes_data]))
         photo_gp_mean = float(np.mean([k["photo_rmse_gp"] for k in keyframes_data]))
         reproj_base_mean = float(np.mean([k["reproj_px_base"] for k in keyframes_data]))
@@ -1718,7 +1784,16 @@ def run_experiment() -> dict:
             "num_keyframes": total_keyframes,
             "ate_base_rmse_m": round(ate_base_rmse, 4),
             "ate_gp_rmse_m": round(ate_gp_rmse, 4),
+            "ate_gtsam_rmse_m": round(ate_gtsam_rmse, 4),
             "ate_improvement_pct": round((1.0 - ate_gp_rmse / max(1e-6, ate_base_rmse)) * 100.0, 1),
+            "ate_gtsam_improvement_pct": round((1.0 - ate_gtsam_rmse / max(1e-6, ate_base_rmse)) * 100.0, 1),
+            "surfel_icp_odom_factors": int(slam_m.get("surfel_icp_odom_factors", 0)),
+            "surfel_icp_loop_closures": int(slam_m.get("surfel_icp_loop_closures", 0)),
+            "surfel_deformed_total": int(slam_m.get("surfel_deformed_total", 0)),
+            "gtsam_icp_ms": round(mean_icp_ms, 3),
+            "gtsam_solve_ms": round(mean_solve_ms, 3),
+            "gtsam_deform_ms": round(mean_deform_ms, 3),
+            "loop_closure_links": list(surfel_slam.loop_closure_links),
             "photo_base_intensity": round(photo_base_mean, 2),
             "photo_gp_intensity": round(photo_gp_mean, 2),
             "reproj_base_px": round(reproj_base_mean, 2),
@@ -1733,18 +1808,26 @@ def run_experiment() -> dict:
             "ring_forgotten_cells": int(last_rm["forgotten_cells"]),
         }
 
-        print("=" * 102)
-        print("  HEAD-TO-HEAD BENCHMARK: Baseline TUM DM-VIO vs. DM-VIO + Continuous-Time WNOA GP-SE(3) (24 Keyframes)")
+        print("=" * 124)
+        print("  HEAD-TO-HEAD BENCHMARK: Baseline DM-VIO vs. DM-VIO + WNOA GP-SE(3) vs. GP-SE(3) + GTSAM 2DGS-ICP (24 Keyframes)")
         print("  Camera Input: Real 160x120 MuJoCo `head_camera` Frames w/ 14.8 ms CMOS Rolling Shutter & Neck Pan")
-        print("=" * 102)
-        print(f"  {'Metric':<44} | {'1. Baseline DM-VIO':<22} | {'2. DM-VIO + GP-SE(3)':<22}")
-        print("-" * 102)
-        print(f"  {'8-Pixel Photometric Patch Residual (0..255)':<44} | {photo_base_mean:>14.2f} ADU    | {photo_gp_mean:>14.2f} ADU")
-        print(f"  {'Rolling-Shutter Patch Reprojection Error':<44} | {reproj_base_mean:>14.2f} px     | {reproj_gp_mean:>14.2f} px")
-        print(f"  {'Metric Scale Error |s(t) - 1.000|':<44} | {scale_err_base:>14.2f} %      | {scale_err_gp:>14.2f} % (Locked t=0)")
-        print(f"  {'3D Trajectory ATE RMSE (Zero-Cheat Blind)':<44} | {ate_base_rmse:>14.4f} m      | {ate_gp_rmse:>14.4f} m (-{summary['ate_improvement_pct']:.1f}%)")
-        print(f"  {'Solver CPU Time / Keyframe (Python / C++)':<44} | {t_base_mean_ms:>9.2f} ms (~0.008ms)| {t_gp_mean_ms:>9.2f} ms (~0.011ms)")
-        print("-" * 102)
+        print("=" * 124)
+        print(f"  {'Metric':<42} | {'1. Baseline DM-VIO':<22} | {'2. DM-VIO + GP-SE(3)':<24} | {'3. +GTSAM 2DGS-ICP':<24}")
+        print("-" * 124)
+        print(f"  {'8-Pixel Photometric Patch Residual (0..255)':<42} | {photo_base_mean:>14.2f} ADU    | {photo_gp_mean:>14.2f} ADU      | {photo_gp_mean:>14.2f} ADU")
+        print(f"  {'Rolling-Shutter Patch Reprojection Error':<42} | {reproj_base_mean:>14.2f} px     | {reproj_gp_mean:>14.2f} px       | {reproj_gp_mean:>14.2f} px")
+        print(f"  {'Metric Scale Error |s(t) - 1.000|':<42} | {scale_err_base:>14.2f} %      | {scale_err_gp:>14.2f} % (Locked) | {scale_err_gp:>14.2f} % (Locked)")
+        print(
+            f"  {'3D Trajectory ATE RMSE (Zero-Cheat Blind)':<42} | {ate_base_rmse:>14.4f} m      | "
+            f"{ate_gp_rmse:>9.4f} m (-{summary['ate_improvement_pct']:.1f}%)   | "
+            f"{ate_gtsam_rmse:>9.4f} m (-{summary['ate_gtsam_improvement_pct']:.1f}%)"
+        )
+        print(
+            f"  {'Solver CPU Time / Keyframe (C++ Engine)':<42} | {t_base_mean_ms:>9.2f} ms (~0.008ms)| "
+            f"{t_gp_mean_ms:>9.2f} ms (~0.011ms)  | "
+            f"ICP={mean_icp_ms:.2f}+GTSAM={mean_solve_ms:.2f}ms"
+        )
+        print("-" * 124)
         last_atag = last_rm.get("ankle_tag", {})
         last_imp = last_rm.get("imprint_state", {})
         last_col = last_rm.get("collision_state", {})
@@ -1829,6 +1912,13 @@ def run_experiment() -> dict:
             f"head_blocked={last_rm.get('n_overhang_blocked_cells', 0)} | "
             f"D* Lite={last_rm.get('plan_ms', 0.0):.2f} ms"
         )
+        print(
+            f"  * GTSAM 2DGS Surfel-ICP : "
+            f"scan2map={summary['surfel_icp_odom_factors']} | loop_closures={summary['surfel_icp_loop_closures']} "
+            f"{summary['loop_closure_links']} | deformed_splats={summary['surfel_deformed_total']} "
+            f"(events={last_rm.get('deform_events', 0)}) | C++ ICP={summary['gtsam_icp_ms']:.3f}ms "
+            f"Solve={summary['gtsam_solve_ms']:.3f}ms Deform={summary['gtsam_deform_ms']:.3f}ms"
+        )
         ht = summary.get("pi_hil_telemetry", {})
         if ht.get("hil_active"):
             print(
@@ -1859,6 +1949,8 @@ def run_experiment() -> dict:
             "gt_traj": gt_traj,
             "dmvio_only_traj": dmvio_only_traj,
             "dmvio_gp_traj": dmvio_gp_traj,
+            "gtsam_icp_traj": gtsam_icp_traj,
+            "loop_closure_links": list(surfel_slam.loop_closure_links),
             "world_landmarks": [
                 {"id": idx, "name": name, "x": lx, "y": ly, "z_top": lm_heights.get(name, 0.35)}
                 for idx, (lx, ly, name) in bridge.slam.world_landmarks.items()
@@ -2079,7 +2171,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <div class="card" style="border-color:rgba(56,189,248,0.5);">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px; gap:6px; flex-wrap:wrap;">
           <h2 style="font-size:14px; font-weight:700; margin:0;">
-            🌐 TUM `DM-VIO` Pangolin 3D + `hbb1` 2D Gaussian Splatting (0 Tris)
+            🌐 4 Layers of the Map
           </h2>
           <div style="display:flex; align-items:center; gap:4px;">
             <span class="badge" style="color:#38bdf8;" id="lbl-ring-badge">L-Drag:Orbit | R-Drag:Pan | Wheel:Zoom</span>
@@ -2109,7 +2201,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         </div>
         <canvas id="cv-pangolin" width="440" height="275" style="cursor:grab;"></canvas>
         <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:6px; margin-top:6px; font-size:11.5px;">
-          <span style="color:#94a3b8;">Trajectories: <b style="color:#f8fafc;">White Dashed=GT</b> · <b style="color:#f87171;">Red=DM-VIO</b> · <b style="color:#4ade80;">Green=GP-SE(3)</b></span>
+          <span style="color:#94a3b8; display:flex; flex-wrap:wrap; align-items:center; gap:8px;">
+            <span>Trajectories:</span>
+            <label style="cursor:pointer; color:#f8fafc;"><input type="checkbox" id="chk-traj-gt" checked onchange="renderAll()" /> <b>White=GT</b></label>
+            <label style="cursor:pointer; color:#f87171;"><input type="checkbox" id="chk-traj-base" checked onchange="renderAll()" /> <b>Red=DM-VIO</b></label>
+            <label style="cursor:pointer; color:#4ade80;"><input type="checkbox" id="chk-traj-gp" checked onchange="renderAll()" /> <b>Green=GP-SE(3)</b></label>
+            <label style="cursor:pointer; color:#38bdf8;"><input type="checkbox" id="chk-traj-gtsam" checked onchange="renderAll()" /> <b>Cyan=GTSAM+2DGS-ICP</b></label>
+            <label style="cursor:pointer; color:#facc15;"><input type="checkbox" id="chk-traj-loop" checked onchange="renderAll()" /> <b>Gold=Loop</b></label>
+          </span>
           <div style="display:flex; align-items:center; gap:8px;">
             <select id="sel-2dgs-mode" onchange="renderAll()" style="background:#0f172a; color:#38bdf8; border:1px solid #334155; border-radius:4px; padding:2px 6px; font-size:11px; font-weight:600;">
               <option value="0">🎨 2DGS Radiance (RGB)</option>
@@ -2342,7 +2441,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const s = BENCH.summary;
       const hdr = document.getElementById('hdr-ate-badge');
       if (hdr && s) {
-        hdr.textContent = `ATE RMSE Reduced by ${s.ate_improvement_pct}% (${s.ate_base_rmse_m}m → ${s.ate_gp_rmse_m}m)`;
+        if (s.ate_gtsam_rmse_m !== undefined) {
+          hdr.textContent = `ATE RMSE: ${s.ate_base_rmse_m}m → ${s.ate_gp_rmse_m}m (GP) → ${s.ate_gtsam_rmse_m}m (GTSAM+2DGS-ICP, -${s.ate_gtsam_improvement_pct}%, LC=${s.surfel_icp_loop_closures || 0})`;
+        } else {
+          hdr.textContent = `ATE RMSE Reduced by ${s.ate_improvement_pct}% (${s.ate_base_rmse_m}m → ${s.ate_gp_rmse_m}m)`;
+        }
       }
     }
 
@@ -3336,16 +3439,49 @@ void main() {
         ctx.setLineDash([]);
       };
 
-      drawTraj(BENCH.gt_traj, 'rgba(248,250,252,0.75)', 1.6, true);
-      if (viewMode === 'base' || viewMode === 'both') {
+      const showGt = !document.getElementById('chk-traj-gt') || document.getElementById('chk-traj-gt').checked;
+      const showBase = !document.getElementById('chk-traj-base') || document.getElementById('chk-traj-base').checked;
+      const showGp = !document.getElementById('chk-traj-gp') || document.getElementById('chk-traj-gp').checked;
+      const showGtsam = !document.getElementById('chk-traj-gtsam') || document.getElementById('chk-traj-gtsam').checked;
+      const showLoop = !document.getElementById('chk-traj-loop') || document.getElementById('chk-traj-loop').checked;
+
+      if (showGt) {
+        drawTraj(BENCH.gt_traj, '#ffffff', 2.0, true);
+      }
+      if (showBase && (viewMode === 'base' || viewMode === 'both')) {
         drawTraj(BENCH.dmvio_only_traj, '#f87171', 2.0, false);
       }
       if (viewMode === 'gp' || viewMode === 'both') {
-        drawTraj(BENCH.dmvio_gp_traj, '#4ade80', 2.4, false);
+        if (showGp) {
+          drawTraj(BENCH.dmvio_gp_traj, '#4ade80', 2.2, false);
+        }
+        if (showGtsam && BENCH.gtsam_icp_traj && BENCH.gtsam_icp_traj.length > 0) {
+          drawTraj(BENCH.gtsam_icp_traj, '#38bdf8', 2.6, false);
+        }
+        if (showLoop && BENCH.loop_closure_links && BENCH.gtsam_icp_traj) {
+          ctx.strokeStyle = '#facc15';
+          ctx.lineWidth = 2.0;
+          ctx.setLineDash([4, 3]);
+          for (const link of BENCH.loop_closure_links) {
+            const kOld = link[0], kNew = link[1];
+            if (kNew <= curKf && BENCH.gtsam_icp_traj[kOld] && BENCH.gtsam_icp_traj[kNew]) {
+              const pA = BENCH.gtsam_icp_traj[kOld], pB = BENCH.gtsam_icp_traj[kNew];
+              const qA = proj3D(pA[0], pA[1], pA[2] + 0.03);
+              const qB = proj3D(pB[0], pB[1], pB[2] + 0.03);
+              ctx.beginPath();
+              ctx.moveTo(qA[0], qA[1]);
+              ctx.lineTo(qB[0], qB[1]);
+              ctx.stroke();
+            }
+          }
+          ctx.setLineDash([]);
+        }
       }
 
       // Draw 3D Camera Frustum at current keyframe
-      const curPose = viewMode === 'base' ? BENCH.dmvio_only_traj[curKf] : BENCH.dmvio_gp_traj[curKf];
+      const curPose = viewMode === 'base'
+        ? BENCH.dmvio_only_traj[curKf]
+        : ((BENCH.gtsam_icp_traj && BENCH.gtsam_icp_traj[curKf]) || BENCH.dmvio_gp_traj[curKf]);
       const camYaw = BENCH.gt_traj[curKf][4];
       const c0 = proj3D(curPose[0], curPose[1], curPose[2]);
       const fLen = 0.24;
@@ -3542,7 +3678,9 @@ void main() {
       }
 
       // 5. Incremental D* Lite Shortest Path (`planned_path_xyz`) + Waypoint Nodes + 3D Goal (`#22c55e` Lime-Green)
-      const curPose = viewMode === 'base' ? BENCH.dmvio_only_traj[curKf] : BENCH.dmvio_gp_traj[curKf];
+      const curPose = viewMode === 'base'
+        ? BENCH.dmvio_only_traj[curKf]
+        : ((BENCH.gtsam_icp_traj && BENCH.gtsam_icp_traj[curKf]) || BENCH.dmvio_gp_traj[curKf]);
       const duckX = curPose[0], duckY = curPose[1], duckYaw = curPose[3];
       const [dxPx, dyPx] = w2p(duckX, duckY);
 
