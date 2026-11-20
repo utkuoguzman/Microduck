@@ -883,6 +883,58 @@ MD_API int md_scan_ankle_tag_120x160(const uint8_t* rgb_160, int y_min, int y_ma
     return n_px;
 }
 
+namespace {
+
+inline void make_ortho_tangent(float nx, float ny, float nz, float& tux, float& tuy, float& tuz) {
+    float rx = (std::fabs(nz) < 0.90f) ? 0.0f : 1.0f;
+    float ry = 0.0f;
+    float rz = (std::fabs(nz) < 0.90f) ? 1.0f : 0.0f;
+    float tx = ry * nz - rz * ny;
+    float ty = rz * nx - rx * nz;
+    float tz = rx * ny - ry * nx;
+    float tn = std::sqrt(tx * tx + ty * ty + tz * tz) + 1e-9f;
+    tux = tx / tn;
+    tuy = ty / tn;
+    tuz = tz / tn;
+}
+
+inline bool solve_sym3x3(const double H[6], const double b[3], double abc[3]) {
+    // Symmetric 3x3 stored packed: [h00, h01, h02, h11, h12, h22]
+    double h00 = H[0], h01 = H[1], h02 = H[2];
+    double h11 = H[3], h12 = H[4], h22 = H[5];
+    double c00 = h11 * h22 - h12 * h12;
+    double c01 = h02 * h12 - h01 * h22;
+    double c02 = h01 * h12 - h02 * h11;
+    double det = h00 * c00 + h01 * c01 + h02 * c02;
+    if (std::fabs(det) < 1e-12) return false;
+    double inv_det = 1.0 / det;
+    double c11 = h00 * h22 - h02 * h02;
+    double c12 = h02 * h01 - h00 * h12;
+    double c22 = h00 * h11 - h01 * h01;
+    abc[0] = (c00 * b[0] + c01 * b[1] + c02 * b[2]) * inv_det;
+    abc[1] = (c01 * b[0] + c11 * b[1] + c12 * b[2]) * inv_det;
+    abc[2] = (c02 * b[0] + c12 * b[1] + c22 * b[2]) * inv_det;
+    return true;
+}
+
+struct SpAccum {
+    float su, sv, sI, srho;
+    int scnt;
+    double sum_u, sum_v, sum_rho, sum_uu, sum_uv, sum_vv;
+    double H[6];
+    double rhs[3];
+    int sum_r, sum_g, sum_b;
+    int n;
+};
+
+struct SpCand {
+    bool valid = false;
+    float u, v, d_sp, xw, yw, zw, nx, ny, nz, sigma_u, sigma_v, tux, tuy, tuz, sigma_z2;
+    uint8_t rgb3[3], sw12[12];
+};
+
+}  // namespace
+
 MD_API void md_fuse_flame_and_unproject(
     int n_vio, const float* vio_uv_d_xyz_6,
     int has_opt_depth, const float* opt_depth_120x160,
@@ -893,21 +945,31 @@ MD_API void md_fuse_flame_and_unproject(
     double fx_160, double fy_160, double dt_s,
     int enable_dfd, const float* rho_dfd_fused_12x16, const uint8_t* dfd_valid_12x16,
     int max_static, int max_dyn,
-    float* out_static_f32_10, uint8_t* out_static_u8_15,
+    float* out_static_f32_14, uint8_t* out_static_u8_15,
     float* out_dyn_f32_6, float* out_dyn_obj_6,
     float* out_tof_5, float* out_alpha_beta_2, int* out_counts_3
 ) {
     auto push_static = [&](int& cnt, float xw, float yw, float zw, float s2,
                            const uint8_t* rgb3, const uint8_t* sw12,
-                           float nx, float ny, float nz, float zb, float zt, float radius) {
+                           float nx, float ny, float nz, float zb, float zt,
+                           float sigma_u, float sigma_v, float tux, float tuy, float tuz) {
         if (cnt >= max_static) return;
-        float* fo = out_static_f32_10 + cnt * 10;
+        float* fo = out_static_f32_14 + cnt * 14;
         uint8_t* uo = out_static_u8_15 + cnt * 15;
         fo[0] = xw; fo[1] = yw; fo[2] = zw; fo[3] = s2;
-        fo[4] = nx; fo[5] = ny; fo[6] = nz; fo[7] = zb; fo[8] = zt; fo[9] = radius;
+        fo[4] = nx; fo[5] = ny; fo[6] = nz; fo[7] = zb; fo[8] = zt;
+        fo[9] = sigma_u; fo[10] = sigma_v; fo[11] = tux; fo[12] = tuy; fo[13] = tuz;
         std::memcpy(uo, rgb3, 3);
         std::memcpy(uo + 3, sw12, 12);
         ++cnt;
+    };
+    auto push_static_iso = [&](int& cnt, float xw, float yw, float zw, float s2,
+                               const uint8_t* rgb3, const uint8_t* sw12,
+                               float nx, float ny, float nz, float zb, float zt, float radius_2sig) {
+        float tux, tuy, tuz;
+        make_ortho_tangent(nx, ny, nz, tux, tuy, tuz);
+        float sig = clampf(0.5f * radius_2sig, 0.0055f, 0.045f);
+        push_static(cnt, xw, yw, zw, s2, rgb3, sw12, nx, ny, nz, zb, zt, sig, sig, tux, tuy, tuz);
     };
 
     double sxx = 0.0, sx1 = 0.0, sxy = 0.0, sy1 = 0.0, n_anc = 0.0;
@@ -959,7 +1021,7 @@ MD_API void md_fuse_flame_and_unproject(
     out_alpha_beta_2[0] = static_cast<float>(alpha);
     out_alpha_beta_2[1] = static_cast<float>(beta);
 
-    // Precompute 12x16 coarse unprojected points & normals (used as fallback if superpixel plane is degenerate)
+    // Precompute 12x16 coarse unprojected points & normals (fallback for degenerate small superpixels)
     double d_mb[12][16];
     double pw[12][16][3];
     double nw[12][16][3];
@@ -1007,18 +1069,24 @@ MD_API void md_fuse_flame_and_unproject(
         }
     }
 
+    // Precompute O(1) dynamic neighbor exclusion LUT over 12x16 macroblocks
+    uint8_t dyn_nb_mask[192] = {};
+    for (int mr = 0; mr < 12; ++mr) {
+        for (int mc = 0; mc < 16; ++mc) {
+            int r0 = std::max(0, mr - 1), r1 = std::min(11, mr + 1);
+            int c0 = std::max(0, mc - 1), c1 = std::min(15, mc + 1);
+            uint8_t d = 0;
+            for (int rr = r0; rr <= r1 && !d; ++rr) {
+                for (int cc = c0; cc <= c1; ++cc) {
+                    if (sem_tag_12x16[rr * 16 + cc] == 1) { d = 1; break; }
+                }
+            }
+            dyn_nb_mask[mr * 16 + mc] = d;
+        }
+    }
+
     int n_stat = 0;
     uint8_t rgb3[3], sw12[12];
-    auto has_dyn_nb = [&](int mr, int mc) -> bool {
-        int r0 = std::max(0, mr - 1), r1 = std::min(11, mr + 1);
-        int c0 = std::max(0, mc - 1), c1 = std::min(15, mc + 1);
-        for (int rr = r0; rr <= r1; ++rr) {
-            for (int cc = c0; cc <= c1; ++cc) {
-                if (sem_tag_12x16[rr * 16 + cc] == 1) return true;
-            }
-        }
-        return false;
-    };
 
     // 1A: DM-VIO static patches
     for (int i = 0; i < n_vio; ++i) {
@@ -1026,7 +1094,7 @@ MD_API void md_fuse_flame_and_unproject(
         double u = p[0], v = p[1], dm = p[2], xw = p[3], yw = p[4], zw = p[5];
         int mc = clampi(static_cast<int>(u / 10.0), 0, 15);
         int mr = clampi(static_cast<int>(v / 10.0), 0, 11);
-        if (has_dyn_nb(mr, mc) || dm > 1.85 || zw < -0.03 || zw > 0.75 || v < 6.0) continue;
+        if (dyn_nb_mask[mr * 16 + mc] || dm > 1.85 || zw < -0.03 || zw > 0.75 || v < 6.0) continue;
         float s2 = static_cast<float>(std::max(1e-5, std::pow(0.005 * dm * dm, 2.0)));
         sample_rgb_swatch_2x2_c(rgb_160, static_cast<float>(u), static_cast<float>(v), rgb3, sw12);
         bool sees_floor = false;
@@ -1047,14 +1115,14 @@ MD_API void md_fuse_flame_and_unproject(
         float nxf = static_cast<float>(nw[mr][mc][0]);
         float nyf = static_cast<float>(nw[mr][mc][1]);
         float nzf = static_cast<float>(nw[mr][mc][2]);
-        float rad = clampf(static_cast<float>(0.022 * dm), 0.015f, 0.034f);
+        float rad = clampf(static_cast<float>(0.036 * dm), 0.022f, 0.060f);
         if (sees_floor) {
             float zb = static_cast<float>(std::max(0.085, zw - 0.045));
             float zt = static_cast<float>(std::min(0.75, zw + 0.045));
-            push_static(n_stat, static_cast<float>(xw), static_cast<float>(yw), static_cast<float>(zw), s2, rgb3, sw12, nxf, nyf, nzf, zb, zt, rad);
+            push_static_iso(n_stat, static_cast<float>(xw), static_cast<float>(yw), static_cast<float>(zw), s2, rgb3, sw12, nxf, nyf, nzf, zb, zt, rad);
         } else {
             float zw_pos = static_cast<float>(std::max(0.0, zw));
-            push_static(n_stat, static_cast<float>(xw), static_cast<float>(yw), zw_pos, s2, rgb3, sw12, nxf, nyf, nzf, 0.0f, zw_pos, rad);
+            push_static_iso(n_stat, static_cast<float>(xw), static_cast<float>(yw), zw_pos, s2, rgb3, sw12, nxf, nyf, nzf, 0.0f, zw_pos, rad);
         }
     }
 
@@ -1064,14 +1132,14 @@ MD_API void md_fuse_flame_and_unproject(
         if (zw_t >= -0.03 && zw_t <= 0.75) {
             sample_rgb_swatch_2x2_c(rgb_160, static_cast<float>(u_tof), static_cast<float>(v_tof), rgb3, sw12);
             float zw_pos = static_cast<float>(std::max(0.0, zw_t));
-            push_static(
+            push_static_iso(
                 n_stat,
                 static_cast<float>(pt_tof_w[0]), static_cast<float>(pt_tof_w[1]), zw_pos, 1e-4f,
                 rgb3, sw12,
                 static_cast<float>(nw[mb_r_tof][mb_c_tof][0]),
                 static_cast<float>(nw[mb_r_tof][mb_c_tof][1]),
                 static_cast<float>(nw[mb_r_tof][mb_c_tof][2]),
-                0.0f, zw_pos, 0.024f
+                0.0f, zw_pos, 0.036f
             );
             double d_tof = tof_range_m;
             for (int i = 0; i < n_vio; ++i) {
@@ -1081,36 +1149,37 @@ MD_API void md_fuse_flame_and_unproject(
                     du >= 0.22 && du <= std::min(1.55, d_tof - 0.14) && zwu >= 0.12 && zwu <= 0.75) {
                     sample_rgb_swatch_2x2_c(rgb_160, static_cast<float>(uu), static_cast<float>(vv), rgb3, sw12);
                     int mru = clampi(static_cast<int>(vv / 10.0), 0, 11);
-                    push_static(
+                    push_static_iso(
                         n_stat, p[3], p[4], static_cast<float>(zwu), 4e-4f, rgb3, sw12,
                         static_cast<float>(nw[mru][mb_c_tof][0]),
                         static_cast<float>(nw[mru][mb_c_tof][1]),
                         static_cast<float>(nw[mru][mb_c_tof][2]),
                         static_cast<float>(std::max(0.09, zwu - 0.045)),
                         static_cast<float>(std::min(0.75, zwu + 0.045)),
-                        0.026f
+                        0.038f
                     );
                 }
             }
         }
     }
 
-    // 1B/1C: HKUST DenseSurfelMapping SLIC-Depth Superpixel Extraction (20x15 = 300 seeds of 8x8 px blocks)
+    // 1B/1C: 40x30 (4x4 px) SLIC-Depth Superpixel Extraction + Anisotropic Truncated 2DGS Tangent/Sigma Fitting
     {
-        constexpr int kSpW = 20;
-        constexpr int kSpH = 15;
-        constexpr int kSpSz = 8;
+        constexpr int kSpW = 40;
+        constexpr int kSpH = 30;
+        constexpr int kSpSz = 4;
         constexpr int kNumSp = kSpW * kSpH;
 
-        float sp_su[kNumSp], sp_sv[kNumSp], sp_sI[kNumSp], sp_srho[kNumSp];
-        int sp_scnt[kNumSp];
+        std::vector<SpAccum> sp(kNumSp);
+        std::memset(sp.data(), 0, sizeof(SpAccum) * kNumSp);
+
         for (int sr = 0; sr < kSpH; ++sr) {
+            int y0 = sr * kSpSz + 1, y1 = sr * kSpSz + 3;
             for (int sc = 0; sc < kSpW; ++sc) {
                 int sid = sr * kSpW + sc;
                 double acc_u = 0.0, acc_v = 0.0, acc_I = 0.0, acc_rho = 0.0;
                 int cnt = 0;
-                int y0 = sr * kSpSz + 2, y1 = sr * kSpSz + 6;
-                int x0 = sc * kSpSz + 2, x1 = sc * kSpSz + 6;
+                int x0 = sc * kSpSz + 1, x1 = sc * kSpSz + 3;
                 for (int y = y0; y < y1; ++y) {
                     int mr = y / 10;
                     for (int x = x0; x < x1; ++x) {
@@ -1134,38 +1203,34 @@ MD_API void md_fuse_flame_and_unproject(
                         ++cnt;
                     }
                 }
-                sp_scnt[sid] = cnt;
+                sp[sid].scnt = cnt;
                 if (cnt > 0) {
-                    sp_su[sid] = static_cast<float>(acc_u / cnt);
-                    sp_sv[sid] = static_cast<float>(acc_v / cnt);
-                    sp_sI[sid] = static_cast<float>(acc_I / cnt);
-                    sp_srho[sid] = static_cast<float>(acc_rho / cnt);
+                    sp[sid].su = static_cast<float>(acc_u / cnt);
+                    sp[sid].sv = static_cast<float>(acc_v / cnt);
+                    sp[sid].sI = static_cast<float>(acc_I / cnt);
+                    sp[sid].srho = static_cast<float>(acc_rho / cnt);
                 } else {
-                    sp_su[sid] = static_cast<float>(sc * kSpSz + 4);
-                    sp_sv[sid] = static_cast<float>(sr * kSpSz + 4);
-                    sp_sI[sid] = 110.0f;
-                    sp_srho[sid] = 0.0f;
+                    sp[sid].su = static_cast<float>(sc * kSpSz + 2);
+                    sp[sid].sv = static_cast<float>(sr * kSpSz + 2);
+                    sp[sid].sI = 110.0f;
+                    sp[sid].srho = 0.0f;
                 }
             }
         }
 
-        // 1 fast SLIC local assignment pass over pixels -> accumulate per-superpixel statistics
-        double sp_sum_u[kNumSp] = {}, sp_sum_v[kNumSp] = {}, sp_sum_rho[kNumSp] = {};
-        double sp_sum_r[kNumSp] = {}, sp_sum_g[kNumSp] = {}, sp_sum_b[kNumSp] = {};
-        double sp_H[kNumSp][6] = {};     // symmetric 3x3 normal matrix on (xn, yn, 1)
-        double sp_rhs[kNumSp][3] = {};   // RHS for a*xn + b*yn + c = rho
-        int sp_n[kNumSp] = {};
-
+        // Fast local 2x2 SLIC assignment + 2D pixel covariance moment accumulation
+        const double inv_fx = 1.0 / fx_160;
+        const double inv_fy = 1.0 / fy_160;
         for (int y = 0; y < kH; ++y) {
             int mr = y / 10;
-            int sr_base = y / kSpSz;
-            int sr_lo = std::max(0, sr_base - ((y % kSpSz) < 3 ? 1 : 0));
-            int sr_hi = std::min(kSpH - 1, sr_base + ((y % kSpSz) >= 5 ? 1 : 0));
+            int sr_base = y >> 2;
+            int sr_lo = std::max(0, sr_base - ((y & 3) < 2 ? 1 : 0));
+            int sr_hi = std::min(kSpH - 1, sr_base + ((y & 3) >= 2 ? 1 : 0));
             double vray = y + 0.5;
-            double yn = -(vray - 60.0) / fy_160;
+            double yn = -(vray - 60.0) * inv_fy;
             for (int x = 0; x < kW; ++x) {
                 int mc = x / 10;
-                if (has_dyn_nb(mr, mc)) continue;
+                if (dyn_nb_mask[mr * 16 + mc]) continue;
                 float dm;
                 if (has_opt_depth && opt_depth_120x160) {
                     dm = opt_depth_120x160[y * kW + x];
@@ -1178,28 +1243,26 @@ MD_API void md_fuse_flame_and_unproject(
                 }
                 float rho_p = 1.0f / dm;
                 const uint8_t* rp = rgb_160 ? (rgb_160 + (y * kW + x) * 3) : nullptr;
-                float r8 = rp ? static_cast<float>(rp[0]) : 90.0f;
-                float g8 = rp ? static_cast<float>(rp[1]) : 95.0f;
-                float b8 = rp ? static_cast<float>(rp[2]) : 105.0f;
-                float lum = 0.299f * r8 + 0.587f * g8 + 0.114f * b8;
+                float lum = rp ? (0.299f * rp[0] + 0.587f * rp[1] + 0.114f * rp[2]) : 96.0f;
                 double uray = x + 0.5;
-                double xn = (uray - 80.0) / fx_160;
+                double xn = (uray - 80.0) * inv_fx;
 
-                int sc_base = x / kSpSz;
-                int sc_lo = std::max(0, sc_base - ((x % kSpSz) < 3 ? 1 : 0));
-                int sc_hi = std::min(kSpW - 1, sc_base + ((x % kSpSz) >= 5 ? 1 : 0));
+                int sc_base = x >> 2;
+                int sc_lo = std::max(0, sc_base - ((x & 3) < 2 ? 1 : 0));
+                int sc_hi = std::min(kSpW - 1, sc_base + ((x & 3) >= 2 ? 1 : 0));
 
                 int best_sid = -1;
                 float best_cost = 1e9f;
                 for (int sr = sr_lo; sr <= sr_hi; ++sr) {
                     for (int sc = sc_lo; sc <= sc_hi; ++sc) {
                         int sid = sr * kSpW + sc;
-                        if (sp_scnt[sid] == 0) continue;
-                        float du = static_cast<float>(uray) - sp_su[sid];
-                        float dv = static_cast<float>(vray) - sp_sv[sid];
-                        float dI = lum - sp_sI[sid];
-                        float dr = rho_p - sp_srho[sid];
-                        float cost = (du * du + dv * dv) * (1.0f / 64.0f) + 0.004f * dI * dI + 4.5f * dr * dr;
+                        const auto& ss = sp[sid];
+                        if (ss.scnt == 0) continue;
+                        float du = static_cast<float>(uray) - ss.su;
+                        float dv = static_cast<float>(vray) - ss.sv;
+                        float dI = lum - ss.sI;
+                        float dr = rho_p - ss.srho;
+                        float cost = (du * du + dv * dv) * (1.0f / 16.0f) + 0.004f * dI * dI + 4.5f * dr * dr;
                         if (cost < best_cost) {
                             best_cost = cost;
                             best_sid = sid;
@@ -1207,53 +1270,56 @@ MD_API void md_fuse_flame_and_unproject(
                     }
                 }
                 if (best_sid < 0) continue;
-                // Outlier depth jump check against superpixel seed inverse depth
-                if (std::fabs(rho_p - sp_srho[best_sid]) > std::max(0.18f, 0.28f * sp_srho[best_sid])) continue;
+                if (std::fabs(rho_p - sp[best_sid].srho) > std::max(0.18f, 0.28f * sp[best_sid].srho)) continue;
 
-                sp_n[best_sid] += 1;
-                sp_sum_u[best_sid] += uray;
-                sp_sum_v[best_sid] += vray;
-                sp_sum_rho[best_sid] += rho_p;
-                sp_sum_r[best_sid] += r8;
-                sp_sum_g[best_sid] += g8;
-                sp_sum_b[best_sid] += b8;
+                auto& sa = sp[best_sid];
+                sa.n += 1;
+                sa.sum_u += uray;
+                sa.sum_v += vray;
+                sa.sum_rho += rho_p;
+                sa.sum_uu += uray * uray;
+                sa.sum_uv += uray * vray;
+                sa.sum_vv += vray * vray;
+                if (rp) {
+                    sa.sum_r += rp[0];
+                    sa.sum_g += rp[1];
+                    sa.sum_b += rp[2];
+                } else {
+                    sa.sum_r += 96;
+                    sa.sum_g += 96;
+                    sa.sum_b += 96;
+                }
 
-                sp_H[best_sid][0] += xn * xn;
-                sp_H[best_sid][1] += xn * yn;
-                sp_H[best_sid][2] += xn;
-                sp_H[best_sid][3] += yn * yn;
-                sp_H[best_sid][4] += yn;
-                sp_H[best_sid][5] += 1.0;
+                sa.H[0] += xn * xn;
+                sa.H[1] += xn * yn;
+                sa.H[2] += xn;
+                sa.H[3] += yn * yn;
+                sa.H[4] += yn;
+                sa.H[5] += 1.0;
 
-                sp_rhs[best_sid][0] += xn * rho_p;
-                sp_rhs[best_sid][1] += yn * rho_p;
-                sp_rhs[best_sid][2] += rho_p;
+                sa.rhs[0] += xn * rho_p;
+                sa.rhs[1] += yn * rho_p;
+                sa.rhs[2] += rho_p;
             }
         }
 
-        // First collect valid superpixels in camera & world coordinates
-        struct SpCand {
-            bool valid = false;
-            float u, v, d_sp, xw, yw, zw, nx, ny, nz, radius, sigma_z2;
-            uint8_t rgb3[3], sw12[12];
-        };
         std::vector<SpCand> sp_cands(kNumSp);
-
         for (int sr = 0; sr < kSpH; ++sr) {
             for (int sc = 0; sc < kSpW; ++sc) {
                 int sid = sr * kSpW + sc;
-                int npix = sp_n[sid];
-                if (npix < 12) continue;
+                const auto& sa = sp[sid];
+                int npix = sa.n;
+                if (npix < 5) continue;
                 double inv_n = 1.0 / npix;
-                double u_m = sp_sum_u[sid] * inv_n;
-                double v_m = sp_sum_v[sid] * inv_n;
-                double rho_m = sp_sum_rho[sid] * inv_n;
+                double u_m = sa.sum_u * inv_n;
+                double v_m = sa.sum_v * inv_n;
+                double rho_m = sa.sum_rho * inv_n;
                 if (rho_m < 0.45) continue;
                 double d_sp = 1.0 / rho_m;
                 if (d_sp < 0.16 || d_sp > 1.85) continue;
 
-                double xn_c = (u_m - 80.0) / fx_160;
-                double yn_c = -(v_m - 60.0) / fy_160;
+                double xn_c = (u_m - 80.0) * inv_fx;
+                double yn_c = -(v_m - 60.0) * inv_fy;
                 double xc = xn_c * d_sp, yc = yn_c * d_sp, zc = -d_sp;
                 double rz = cam_xmat_9[6] * xc + cam_xmat_9[7] * yc + cam_xmat_9[8] * zc;
                 if (!has_opt_depth && rz >= -0.025) continue;
@@ -1268,38 +1334,94 @@ MD_API void md_fuse_flame_and_unproject(
                     if (zw < -0.035 || zw > 0.035) continue;
                 }
 
-                // Least-squares plane fit in inverse depth: a*xn + b*yn + c = rho
+                // Least-squares plane normal fit in inverse depth: a*xn + b*yn + c = rho (stack solver, zero allocs)
                 int mr = clampi(static_cast<int>(v_m / 10.0), 0, 11);
                 int mc = clampi(static_cast<int>(u_m / 10.0), 0, 15);
                 double nxw = nw[mr][mc][0], nyw = nw[mr][mc][1], nzw = nw[mr][mc][2];
-                double cos_view = 0.55;
+                double nxc = cam_xmat_9[0] * nxw + cam_xmat_9[3] * nyw + cam_xmat_9[6] * nzw;
+                double nyc = cam_xmat_9[1] * nxw + cam_xmat_9[4] * nyw + cam_xmat_9[7] * nzw;
+                double nzc = cam_xmat_9[2] * nxw + cam_xmat_9[5] * nyw + cam_xmat_9[8] * nzw;
 
-                std::vector<double> A_p = {
-                    sp_H[sid][0] + 1e-7, sp_H[sid][1], sp_H[sid][2],
-                    sp_H[sid][1], sp_H[sid][3] + 1e-7, sp_H[sid][4],
-                    sp_H[sid][2], sp_H[sid][4], sp_H[sid][5] + 1e-7
+                const double H_reg[6] = {
+                    sa.H[0] + 1e-7, sa.H[1], sa.H[2],
+                    sa.H[3] + 1e-7, sa.H[4], sa.H[5] + 1e-7
                 };
-                std::vector<double> b_p = {sp_rhs[sid][0], sp_rhs[sid][1], sp_rhs[sid][2]};
-                std::vector<double> abc(3, 0.0);
-                if (npix >= 16 && solve_linear_dense(3, A_p, b_p, abc)) {
-                    // Plane in cam frame: a*xc + b*yc - c*zc = 1 => camera-facing normal (-a, -b, +c)
-                    double nxc = -abc[0], nyc = -abc[1], nzc = abc[2];
-                    double ncn = std::sqrt(nxc * nxc + nyc * nyc + nzc * nzc);
+                double abc[3] = {0.0, 0.0, 0.0};
+                if (npix >= 7 && solve_sym3x3(H_reg, sa.rhs, abc)) {
+                    double px_c = -abc[0], py_c = -abc[1], pz_c = abc[2];
+                    double ncn = std::sqrt(px_c * px_c + py_c * py_c + pz_c * pz_c);
                     if (ncn > 1e-5) {
-                        nxc /= ncn; nyc /= ncn; nzc /= ncn;
+                        px_c /= ncn; py_c /= ncn; pz_c /= ncn;
                         double vr_len = std::sqrt(xn_c * xn_c + yn_c * yn_c + 1.0);
-                        double vx_c = -xn_c / vr_len, vy_c = -yn_c / vr_len, vz_c = 1.0 / vr_len;
-                        double cv = nxc * vx_c + nyc * vy_c + nzc * vz_c;
-                        if (cv < 0.0) { nxc = -nxc; nyc = -nyc; nzc = -nzc; cv = -cv; }
+                        double cv = (px_c * (-xn_c) + py_c * (-yn_c) + pz_c) / vr_len;
+                        if (cv < 0.0) { px_c = -px_c; py_c = -py_c; pz_c = -pz_c; cv = -cv; }
                         if (cv >= 0.20) {
-                            cos_view = clampd(cv, 0.28, 1.0);
+                            nxc = px_c; nyc = py_c; nzc = pz_c;
                             nxw = cam_xmat_9[0] * nxc + cam_xmat_9[1] * nyc + cam_xmat_9[2] * nzc;
                             nyw = cam_xmat_9[3] * nxc + cam_xmat_9[4] * nyc + cam_xmat_9[5] * nzc;
                             nzw = cam_xmat_9[6] * nxc + cam_xmat_9[7] * nyc + cam_xmat_9[8] * nzc;
                         }
                     }
                 }
-                if (nzw < -0.15 && zw < 0.06) { nxw = -nxw; nyw = -nyw; nzw = -nzw; }
+                if (nzw < -0.15 && zw < 0.06) {
+                    nxw = -nxw; nyw = -nyw; nzw = -nzw;
+                    nxc = -nxc; nyc = -nyc; nzc = -nzc;
+                }
+
+                // 2D image covariance PCA -> exact perspective ray-plane projection onto tangent plane -> (tu, sigma_u, sigma_v)
+                double Cuu = std::max(0.60, sa.sum_uu * inv_n - u_m * u_m + 0.0833);
+                double Cuv = sa.sum_uv * inv_n - u_m * v_m;
+                double Cvv = std::max(0.60, sa.sum_vv * inv_n - v_m * v_m + 0.0833);
+                double tr_c = Cuu + Cvv;
+                double disc_c = std::sqrt(std::max(0.0, (Cuu - Cvv) * (Cuu - Cvv) + 4.0 * Cuv * Cuv));
+                double lam1 = std::max(0.50, 0.5 * (tr_c + disc_c));
+                double lam2 = std::max(0.35, 0.5 * (tr_c - disc_c));
+                double ang_c = 0.5 * std::atan2(2.0 * Cuv, Cuu - Cvv);
+                double eu = std::cos(ang_c), ev = std::sin(ang_c);
+                double s1_px = std::sqrt(lam1), s2_px = std::sqrt(lam2);
+
+                // Ray-plane Jacobian maps 1-sigma image offset (du, dv) directly onto the 3D plane (p - p0).n = 0
+                double r0_n = xn_c * nxc + yn_c * nyc - nzc;
+                if (std::fabs(r0_n) < 0.18) r0_n = (r0_n < 0.0) ? -0.18 : 0.18;
+                double inv_r0n = 1.0 / r0_n;
+                auto project_offset_world = [&](double du_p, double dv_p, double out_w[3]) {
+                    double dxn = du_p * inv_fx;
+                    double dyn = -dv_p * inv_fy;
+                    double sp_k = (dxn * nxc + dyn * nyc) * inv_r0n;
+                    double dcx = d_sp * (dxn - sp_k * xn_c);
+                    double dcy = d_sp * (dyn - sp_k * yn_c);
+                    double dcz = d_sp * sp_k;
+                    out_w[0] = cam_xmat_9[0] * dcx + cam_xmat_9[1] * dcy + cam_xmat_9[2] * dcz;
+                    out_w[1] = cam_xmat_9[3] * dcx + cam_xmat_9[4] * dcy + cam_xmat_9[5] * dcz;
+                    out_w[2] = cam_xmat_9[6] * dcx + cam_xmat_9[7] * dcy + cam_xmat_9[8] * dcz;
+                };
+                double dp1_w[3], dp2_w[3];
+                project_offset_world(s1_px * eu, s1_px * ev, dp1_w);
+                project_offset_world(-s2_px * ev, s2_px * eu, dp2_w);
+
+                // Enforce exact orthogonality to n_w and pick major axis sigma_u >= sigma_v
+                double dot1n = dp1_w[0] * nxw + dp1_w[1] * nyw + dp1_w[2] * nzw;
+                double g1x = dp1_w[0] - dot1n * nxw, g1y = dp1_w[1] - dot1n * nyw, g1z = dp1_w[2] - dot1n * nzw;
+                double dot2n = dp2_w[0] * nxw + dp2_w[1] * nyw + dp2_w[2] * nzw;
+                double g2x = dp2_w[0] - dot2n * nxw, g2y = dp2_w[1] - dot2n * nyw, g2z = dp2_w[2] - dot2n * nzw;
+                double len1 = std::sqrt(g1x * g1x + g1y * g1y + g1z * g1z);
+                double len2 = std::sqrt(g2x * g2x + g2y * g2y + g2z * g2z);
+
+                float su_val = clampf(static_cast<float>(1.55 * len1), 0.0055f, 0.052f);
+                float sv_val = clampf(static_cast<float>(1.55 * len2), 0.0050f, 0.040f);
+                float tux_w, tuy_w, tuz_w;
+                if (len2 > len1 && len2 > 1e-6) {
+                    std::swap(su_val, sv_val);
+                    tux_w = static_cast<float>(g2x / len2);
+                    tuy_w = static_cast<float>(g2y / len2);
+                    tuz_w = static_cast<float>(g2z / len2);
+                } else if (len1 > 1e-6) {
+                    tux_w = static_cast<float>(g1x / len1);
+                    tuy_w = static_cast<float>(g1y / len1);
+                    tuz_w = static_cast<float>(g1z / len1);
+                } else {
+                    make_ortho_tangent(static_cast<float>(nxw), static_cast<float>(nyw), static_cast<float>(nzw), tux_w, tuy_w, tuz_w);
+                }
 
                 SpCand cand;
                 cand.valid = true;
@@ -1312,25 +1434,75 @@ MD_API void md_fuse_flame_and_unproject(
                 cand.nx = static_cast<float>(nxw);
                 cand.ny = static_cast<float>(nyw);
                 cand.nz = static_cast<float>(nzw);
-                float sp_rad = static_cast<float>(0.85 * 1.4142 * d_sp * kSpSz / (fx_160 * std::max(0.32, cos_view)));
-                cand.radius = clampf(sp_rad, 0.015f, 0.048f);
+                cand.sigma_u = su_val;
+                cand.sigma_v = sv_val;
+                cand.tux = tux_w;
+                cand.tuy = tuy_w;
+                cand.tuz = tuz_w;
                 double err_scale = has_opt_depth ? 0.008 : 0.015;
                 cand.sigma_z2 = static_cast<float>(std::max(1e-4, std::pow(err_scale * d_sp * d_sp, 2.0)));
                 sample_rgb_swatch_2x2_c(rgb_160, cand.u, cand.v, cand.rgb3, cand.sw12);
+                if (rgb_160 && npix > 0) {
+                    cand.rgb3[0] = static_cast<uint8_t>(clampi((sa.sum_r + (npix >> 1)) / npix, 0, 255));
+                    cand.rgb3[1] = static_cast<uint8_t>(clampi((sa.sum_g + (npix >> 1)) / npix, 0, 255));
+                    cand.rgb3[2] = static_cast<uint8_t>(clampi((sa.sum_b + (npix >> 1)) / npix, 0, 255));
+                }
                 sp_cands[sid] = cand;
             }
         }
 
-        // Emit valid superpixel surfels with overhang free-space check (`sees_floor`)
+        // Emit variable-size overlapping 2DGS splat observations with overhang free-space check (`sees_floor`)
         for (int sr = 0; sr < kSpH; ++sr) {
             for (int sc = 0; sc < kSpW; ++sc) {
                 int sid = sr * kSpW + sc;
                 const auto& c = sp_cands[sid];
                 if (!c.valid) continue;
-                // Keep floor sampling crisp (skip every other very close redundant floor superpixel only if dense)
+
+                int sw_contrast = 0;
+                for (int k = 0; k < 4; ++k) {
+                    const uint8_t* spx = c.sw12 + k * 3;
+                    int lc = std::abs(static_cast<int>(spx[0]) - static_cast<int>(c.rgb3[0]))
+                           + std::abs(static_cast<int>(spx[1]) - static_cast<int>(c.rgb3[1]))
+                           + std::abs(static_cast<int>(spx[2]) - static_cast<int>(c.rgb3[2]));
+                    if (lc > sw_contrast) sw_contrast = lc;
+                }
+
+                int coplanar_nbs = 0;
+                const int dnb[4][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+                for (int ni = 0; ni < 4; ++ni) {
+                    int nsr = sr + dnb[ni][0];
+                    int nsc = sc + dnb[ni][1];
+                    if (nsr < 0 || nsr >= kSpH || nsc < 0 || nsc >= kSpW) continue;
+                    const auto& nb = sp_cands[nsr * kSpW + nsc];
+                    if (!nb.valid) continue;
+                    float ndot = c.nx * nb.nx + c.ny * nb.ny + c.nz * nb.nz;
+                    if (ndot < 0.92f) continue;
+                    float pdist = std::fabs((nb.xw - c.xw) * c.nx + (nb.yw - c.yw) * c.ny + (nb.zw - c.zw) * c.nz);
+                    if (pdist > 0.018f) continue;
+                    int cdiff = std::abs(static_cast<int>(nb.rgb3[0]) - static_cast<int>(c.rgb3[0]))
+                              + std::abs(static_cast<int>(nb.rgb3[1]) - static_cast<int>(c.rgb3[1]))
+                              + std::abs(static_cast<int>(nb.rgb3[2]) - static_cast<int>(c.rgb3[2]));
+                    if (cdiff <= 58) ++coplanar_nbs;
+                }
+
+                float var_mult = 1.0f;
+                if (coplanar_nbs == 0 || sw_contrast > 78) {
+                    var_mult = 0.88f;
+                } else if (coplanar_nbs == 1) {
+                    var_mult = 1.00f;
+                } else if (coplanar_nbs == 2) {
+                    var_mult = 1.10f;
+                } else if (coplanar_nbs == 3) {
+                    var_mult = 1.22f;
+                } else {
+                    var_mult = (sw_contrast < 32) ? 1.32f : 1.24f;
+                }
+                float su_emit = clampf(c.sigma_u * var_mult, 0.0055f, 0.056f);
+                float sv_emit = clampf(c.sigma_v * var_mult, 0.0050f, 0.044f);
+
                 bool sees_floor = false;
-                if (has_opt_depth && c.zw >= 0.135f && sr < kSpH - 2) {
-                    for (int sr_l = sr + 2; sr_l < kSpH; ++sr_l) {
+                if (has_opt_depth && c.zw >= 0.135f && sr < kSpH - 3) {
+                    for (int sr_l = sr + 3; sr_l < kSpH; ++sr_l) {
                         const auto& cl = sp_cands[sr_l * kSpW + sc];
                         if (cl.valid && cl.d_sp > c.d_sp + 0.16f && cl.zw < 0.055f) {
                             sees_floor = true;
@@ -1341,9 +1513,9 @@ MD_API void md_fuse_flame_and_unproject(
                 if (sees_floor) {
                     float zb = std::max(0.085f, c.zw - 0.045f);
                     float zt = std::min(0.75f, c.zw + 0.040f);
-                    push_static(n_stat, c.xw, c.yw, c.zw, c.sigma_z2, c.rgb3, c.sw12, c.nx, c.ny, c.nz, zb, zt, c.radius);
+                    push_static(n_stat, c.xw, c.yw, c.zw, c.sigma_z2, c.rgb3, c.sw12, c.nx, c.ny, c.nz, zb, zt, su_emit, sv_emit, c.tux, c.tuy, c.tuz);
                 } else {
-                    push_static(n_stat, c.xw, c.yw, c.zw, c.sigma_z2, c.rgb3, c.sw12, c.nx, c.ny, c.nz, 0.0f, c.zw, c.radius);
+                    push_static(n_stat, c.xw, c.yw, c.zw, c.sigma_z2, c.rgb3, c.sw12, c.nx, c.ny, c.nz, 0.0f, c.zw, su_emit, sv_emit, c.tux, c.tuy, c.tuz);
                 }
             }
         }
@@ -1380,7 +1552,7 @@ MD_API void md_fuse_flame_and_unproject(
                     std::memcpy(sw12 + 6, s10, 3);
                     std::memcpy(sw12 + 9, s11, 3);
                     float zw_pos = static_cast<float>(std::max(0.0, zw));
-                    push_static(n_stat, static_cast<float>(xw), static_cast<float>(yw), zw_pos, 0.0025f, rgb3, sw12, 0.0f, 0.0f, 1.0f, 0.0f, zw_pos, 0.028f);
+                    push_static_iso(n_stat, static_cast<float>(xw), static_cast<float>(yw), zw_pos, 0.0025f, rgb3, sw12, 0.0f, 0.0f, 1.0f, 0.0f, zw_pos, 0.044f);
                 }
             }
         }
@@ -1443,10 +1615,14 @@ MD_API void md_fuse_flame_and_unproject(
 
 namespace {
 
+constexpr size_t kMaxLocalSurfels = 8192;
+constexpr size_t kMaxInactiveSurfels = 65536;
+
 struct SurfelElement {
     float px, py, pz;        // 3D world position (m)
     float nx, ny, nz;        // 3D world unit normal
-    float radius;            // Disk radius (m)
+    float tux, tuy, tuz;     // Principal 3D unit tangent vector on plane perpendicular to n
+    float sigma_u, sigma_v;  // Anisotropic 1-sigma Gaussian tangent scales (2*sigma truncation)
     float weight;            // Accumulated precision (1/sigma^2), capped <= 120.0f
     float z_bot_hint;        // Observed patch bottom-Z (m) (>= 0.055f for floating overhang)
     float z_top_hint;        // Observed patch top-Z (m)
@@ -1456,6 +1632,7 @@ struct SurfelElement {
     uint8_t bad_obs;         // Projective Z-buffer free-space violation counter
     uint8_t pinned;          // Explicit obstacle/test anchor exempt from single-ray pruning
     uint8_t cls_id;          // 0=flat, 1=ramp, 2=step, 3=obstacle, 4=overhang
+    uint8_t opacity_u8;      // Splat opacity in [0..255]
     uint8_t rgb[3];
     uint8_t swatch_2x2[12];
 };
@@ -1569,12 +1746,12 @@ struct MdSurfelMapHandle {
     std::vector<int> touched_list;
     std::vector<uint8_t> visited_trace;
 
-    // Pure 3D Surfel & Plan output buffers (ZERO triangles)
-    // Per world surfel:
-    //   world_surfels_f32 (M x 11): px, py, pz, nx, ny, nz, radius, z_bot, z_top, hc_val, dyn_risk
-    //   world_surfels_u8  (M x 18): cls_id, has_hc, update_times_clamped, rgb[3], swatch_2x2[12]
+    // Pure Truncated 2DGS Splat & Plan output buffers (ZERO triangles)
+    // Per world splat:
+    //   world_surfels_f32 (M x 15): px, py, pz, nx, ny, nz, sigma_u, sigma_v, tux, tuy, tuz, z_bot, z_top, hc_val, dyn_risk
+    //   world_surfels_u8  (M x 19): cls_id, has_hc, update_times_clamped, opacity_u8, rgb[3], swatch_2x2[12]
     //   world_surfels_kf  (M)     : attach_kf_id
-    // Per camera-projected surfel:
+    // Per camera-projected splat:
     //   cam_surfels_f32   (Mc x 5): u_px, v_px, rx_px, ry_px, rot_rad
     //   cam_surfels_widx  (Mc)    : index into world_surfels
     std::vector<float> world_surfels_f32;
@@ -1614,10 +1791,10 @@ struct MdSurfelMapHandle {
             }
         }
 
-        local_surfels.reserve(4096);
-        inactive_surfels.reserve(4096);
+        local_surfels.reserve(kMaxLocalSurfels);
+        inactive_surfels.reserve(16384);
         bucket_head.assign(n2, -1);
-        surfel_next.reserve(4096);
+        surfel_next.reserve(kMaxLocalSurfels);
 
         dyn_occ.assign(n2, 0.0f);
         dyn_z.assign(n2, 0.0f);
@@ -1654,11 +1831,11 @@ struct MdSurfelMapHandle {
         touched_list.reserve(1024);
         visited_trace.resize(n2, 0);
 
-        world_surfels_f32.reserve(4096 * 11);
-        world_surfels_u8.reserve(4096 * 18);
-        world_surfels_kf.reserve(4096);
-        cam_surfels_f32.reserve(2048 * 5);
-        cam_surfels_widx.reserve(2048);
+        world_surfels_f32.reserve(kMaxLocalSurfels * 15);
+        world_surfels_u8.reserve(kMaxLocalSurfels * 19);
+        world_surfels_kf.reserve(kMaxLocalSurfels);
+        cam_surfels_f32.reserve(4096 * 5);
+        cam_surfels_widx.reserve(4096);
         path_xyz_f32.reserve(512 * 3);
         path_uv_f32.reserve(512 * 2);
         active_cells_f32.reserve(n2 * 6);
@@ -1755,19 +1932,18 @@ MD_API int md_surfel_maintain_local(
     h->local_surfels.resize(write_idx);
     h->total_pruned_outliers += n_pruned_now;
 
-    // Cap inactive room pool at 16,384 surfels (evict oldest entries if needed)
-    constexpr size_t kMaxInactive = 16384;
-    if (h->inactive_surfels.size() > kMaxInactive) {
-        size_t excess = h->inactive_surfels.size() - kMaxInactive;
+    // Cap inactive room pool at 65,536 splats (evict oldest entries if needed)
+    if (h->inactive_surfels.size() > kMaxInactiveSurfels) {
+        size_t excess = h->inactive_surfels.size() - kMaxInactiveSurfels;
         h->inactive_surfels.erase(h->inactive_surfels.begin(), h->inactive_surfels.begin() + excess);
     }
 
-    // 2. Reactivate returning surfels from inactive pool if duck re-enters mapped area
+    // 2. Reactivate returning splats from inactive pool if duck re-enters mapped area
     if (!h->inactive_surfels.empty()) {
         size_t iw = 0;
         for (size_t i = 0; i < h->inactive_surfels.size(); ++i) {
             const auto& s = h->inactive_surfels[i];
-            if (s.px >= x_min && s.px <= x_max && s.py >= y_min && s.py <= y_max && h->local_surfels.size() < 4096) {
+            if (s.px >= x_min && s.px <= x_max && s.py >= y_min && s.py <= y_max && h->local_surfels.size() < kMaxLocalSurfels) {
                 h->local_surfels.push_back(s);
             } else {
                 if (iw != i) h->inactive_surfels[iw] = s;
@@ -1826,7 +2002,11 @@ MD_API int md_surfel_maintain_local(
         foot_sf.nx = 0.0f;
         foot_sf.ny = 0.0f;
         foot_sf.nz = 1.0f;
-        foot_sf.radius = 0.045f;
+        foot_sf.tux = std::cos(duck_yaw);
+        foot_sf.tuy = std::sin(duck_yaw);
+        foot_sf.tuz = 0.0f;
+        foot_sf.sigma_u = 0.032f;
+        foot_sf.sigma_v = 0.032f;
         foot_sf.weight = 12.0f;
         foot_sf.z_bot_hint = 0.0f;
         foot_sf.z_top_hint = 0.0f;
@@ -1836,6 +2016,7 @@ MD_API int md_surfel_maintain_local(
         foot_sf.bad_obs = 0;
         foot_sf.pinned = 1;
         foot_sf.cls_id = 0;
+        foot_sf.opacity_u8 = 235;
         foot_sf.rgb[0] = 42; foot_sf.rgb[1] = 74; foot_sf.rgb[2] = 86;
         const uint8_t sw[12] = {58, 114, 138, 32, 72, 92, 34, 76, 96, 64, 126, 152};
         std::memcpy(foot_sf.swatch_2x2, sw, 12);
@@ -1873,7 +2054,7 @@ MD_API void md_surfel_fuse_observations(
     double fx_160,
     double fy_160,
     int n_pts,
-    const float* pts_f32_10,
+    const float* pts_f32_14,
     const uint8_t* pts_u8_15,
     int n_excl,
     const float* excl_xy_2,
@@ -1900,7 +2081,7 @@ MD_API void md_surfel_fuse_observations(
         float meas_zmin[1200];
         std::fill(meas_zmin, meas_zmin + 1200, 999.0f);
         for (int p = 0; p < n_pts; ++p) {
-            const float* pf = pts_f32_10 + p * 10;
+            const float* pf = pts_f32_14 + p * 14;
             double rx = pf[0] - cx0, ry = pf[1] - cy0, rz = pf[2] - cz0;
             double d = -(r20 * rx + r21 * ry + r22 * rz);
             if (d < 0.14 || d > 1.85) continue;
@@ -1950,9 +2131,9 @@ MD_API void md_surfel_fuse_observations(
     static const uint8_t default_rgb[3] = {88, 128, 148};
     static const uint8_t default_sw[12] = {58, 114, 138, 32, 72, 92, 34, 76, 96, 64, 126, 152};
 
-    // 2. Spatial-bucketed Bayesian Kalman fusion & new surfel creation
+    // 2. Spatial-bucketed Bayesian Kalman fusion & new 2DGS splat creation (tighter 0.022 m merge radius)
     for (int p = 0; p < n_pts; ++p) {
-        const float* pf = pts_f32_10 + p * 10;
+        const float* pf = pts_f32_14 + p * 14;
         float xw = pf[0], yw = pf[1], zw = pf[2], sigma_z2 = pf[3];
         if (n_excl > 0 && zw >= 0.060f) {
             bool skip = false;
@@ -1973,7 +2154,17 @@ MD_API void md_surfel_fuse_observations(
         }
         float z_bot_in = pf[7];
         float z_top_in = std::max(zw, pf[8]);
-        float rad_in = clampf(pf[9], 0.014f, 0.052f);
+        float su_in = clampf(pf[9], 0.005f, 0.056f);
+        float sv_in = clampf(pf[10], 0.005f, 0.044f);
+        float tux_in = pf[11], tuy_in = pf[12], tuz_in = pf[13];
+        float tdot = tux_in * nx_in + tuy_in * ny_in + tuz_in * nz_in;
+        tux_in -= tdot * nx_in; tuy_in -= tdot * ny_in; tuz_in -= tdot * nz_in;
+        float tn_in = std::sqrt(tux_in * tux_in + tuy_in * tuy_in + tuz_in * tuz_in);
+        if (tn_in > 1e-4f) {
+            tux_in /= tn_in; tuy_in /= tn_in; tuz_in /= tn_in;
+        } else {
+            make_ortho_tangent(nx_in, ny_in, nz_in, tux_in, tuy_in, tuz_in);
+        }
 
         int iw = floor_div_m(xw, res);
         int jw = floor_div_m(yw, res);
@@ -1988,21 +2179,32 @@ MD_API void md_surfel_fuse_observations(
         const uint8_t* rgb_3 = pts_u8_15 ? (pts_u8_15 + p * 15) : default_rgb;
         const uint8_t* sw_2x2 = pts_u8_15 ? (pts_u8_15 + p * 15 + 3) : default_sw;
 
+        float geom_sig = std::sqrt(su_in * sv_in);
+        float merge_rad = clampf(0.72f * geom_sig, 0.015f, 0.030f);
         int best_idx = -1;
-        float best_d2 = 0.036f * 0.036f;
-        for (int dli = -1; dli <= 1; ++dli) {
+        float best_d2 = merge_rad * merge_rad;
+        int br = (merge_rad > res) ? 2 : 1;
+        for (int dli = -br; dli <= br; ++dli) {
             int nli = li + dli;
             if (nli < 0 || nli >= n) continue;
-            for (int dlj = -1; dlj <= 1; ++dlj) {
+            for (int dlj = -br; dlj <= br; ++dlj) {
                 int nlj = lj + dlj;
                 if (nlj < 0 || nlj >= n) continue;
                 for (int si = h->bucket_head[nli * n + nlj]; si >= 0; si = h->surfel_next[si]) {
                     const auto& sf = h->local_surfels[si];
                     if ((sf.z_bot_hint >= 0.055f) != in_oh) continue;
-                    if (std::fabs(sf.pz - zw) > 0.048f) continue;
+                    float dz = sf.pz - zw;
+                    if (std::fabs(dz) > std::max(0.030f, merge_rad)) continue;
                     float dx = sf.px - xw, dy = sf.py - yw;
-                    float d2 = dx * dx + dy * dy;
+                    float d2 = dx * dx + dy * dy + dz * dz;
                     if (d2 >= best_d2) continue;
+                    if (std::fabs((xw - sf.px) * sf.nx + (yw - sf.py) * sf.ny + (zw - sf.pz) * sf.nz) > 0.018f) continue;
+                    if (d2 > (0.016f * 0.016f)) {
+                        int cdiff = std::abs(static_cast<int>(sf.rgb[0]) - static_cast<int>(rgb_3[0]))
+                                  + std::abs(static_cast<int>(sf.rgb[1]) - static_cast<int>(rgb_3[1]))
+                                  + std::abs(static_cast<int>(sf.rgb[2]) - static_cast<int>(rgb_3[2]));
+                        if (cdiff > 38) continue;
+                    }
                     float ndot = sf.nx * nx_in + sf.ny * ny_in + sf.nz * nz_in;
                     if (ndot >= 0.45f || (sf.pz < 0.05f && zw < 0.05f)) {
                         best_d2 = d2;
@@ -2017,9 +2219,12 @@ MD_API void md_surfel_fuse_observations(
             auto& sf = h->local_surfels[best_idx];
             float w_old = sf.weight;
             float k = clampf(w_in / (w_old + w_in), 0.16f, 0.80f);
-            float new_px = sf.px + k * (xw - sf.px);
-            float new_py = sf.py + k * (yw - sf.py);
-            float new_pz = sf.pz + k * (zw - sf.pz);
+            float dx_m = xw - sf.px;
+            float dy_m = yw - sf.py;
+            float dz_m = zw - sf.pz;
+            float new_px = sf.px + k * dx_m;
+            float new_py = sf.py + k * dy_m;
+            float new_pz = sf.pz + k * dz_m;
 
             int old_b = clampi(floor_div_m(sf.px, res) - i_min, 0, n - 1) * n
                       + clampi(floor_div_m(sf.py, res) - j_min, 0, n - 1);
@@ -2038,7 +2243,29 @@ MD_API void md_surfel_fuse_observations(
             sf.ny = fny / fnn;
             sf.nz = fnz / fnn;
 
-            sf.radius = clampf(std::min(sf.radius, 0.75f * sf.radius + 0.25f * rad_in), 0.014f, 0.052f);
+            if (sf.tux * tux_in + sf.tuy * tuy_in + sf.tuz * tuz_in < 0.0f) {
+                tux_in = -tux_in; tuy_in = -tuy_in; tuz_in = -tuz_in;
+            }
+            float ftx = (1.0f - k) * sf.tux + k * tux_in;
+            float fty = (1.0f - k) * sf.tuy + k * tuy_in;
+            float ftz = (1.0f - k) * sf.tuz + k * tuz_in;
+            float ft_dot = ftx * sf.nx + fty * sf.ny + ftz * sf.nz;
+            ftx -= ft_dot * sf.nx; fty -= ft_dot * sf.ny; ftz -= ft_dot * sf.nz;
+            float ftn = std::sqrt(ftx * ftx + fty * fty + ftz * ftz);
+            if (ftn > 1e-4f) {
+                sf.tux = ftx / ftn; sf.tuy = fty / ftn; sf.tuz = ftz / ftn;
+            } else {
+                make_ortho_tangent(sf.nx, sf.ny, sf.nz, sf.tux, sf.tuy, sf.tuz);
+            }
+            float du_m = std::fabs(dx_m * sf.tux + dy_m * sf.tuy + dz_m * sf.tuz);
+            float tvx_f = sf.ny * sf.tuz - sf.nz * sf.tuy;
+            float tvy_f = sf.nz * sf.tux - sf.nx * sf.tuz;
+            float tvz_f = sf.nx * sf.tuy - sf.ny * sf.tux;
+            float dv_m = std::fabs(dx_m * tvx_f + dy_m * tvy_f + dz_m * tvz_f);
+            float target_su = std::max(su_in, 0.55f * du_m + 0.82f * su_in);
+            float target_sv = std::max(sv_in, 0.55f * dv_m + 0.82f * sv_in);
+            sf.sigma_u = clampf(0.68f * sf.sigma_u + 0.32f * target_su, 0.0055f, 0.056f);
+            sf.sigma_v = clampf(0.68f * sf.sigma_v + 0.32f * target_sv, 0.0050f, 0.044f);
             sf.weight = std::min(120.0f, w_old + w_in);
             sf.z_bot_hint = in_oh ? std::min(sf.z_bot_hint, zb_eff) : 0.0f;
             sf.z_top_hint = std::max(sf.z_top_hint, zt_eff);
@@ -2046,16 +2273,17 @@ MD_API void md_surfel_fuse_observations(
             sf.last_frame_id = h->frame_counter;
             sf.bad_obs = 0;
             if (init_mature) sf.pinned = 1;
+            sf.opacity_u8 = static_cast<uint8_t>(sf.pinned ? 248 : std::min(250, 178 + 24 * static_cast<int>(sf.update_times)));
             sf.cls_id = classify_surfel(sf);
             for (int c = 0; c < 3; ++c) sf.rgb[c] = float_to_u8(0.70f * sf.rgb[c] + 0.30f * rgb_3[c]);
             for (int c = 0; c < 12; ++c) sf.swatch_2x2[c] = float_to_u8(0.70f * sf.swatch_2x2[c] + 0.30f * sw_2x2[c]);
         } else {
-            if (h->local_surfels.size() >= 4096) {
+            if (h->local_surfels.size() >= kMaxLocalSurfels) {
                 size_t wi = 0;
                 int dropped = 0;
                 for (size_t i = 0; i < h->local_surfels.size(); ++i) {
                     const auto& sf = h->local_surfels[i];
-                    if (dropped < 512 && !sf.pinned && sf.cls_id == 0 && (sf.update_times < 3 || (i & 1) == 0)) {
+                    if (dropped < 1024 && !sf.pinned && sf.cls_id == 0 && (sf.update_times < 3 || (i & 1) == 0)) {
                         ++dropped;
                         continue;
                     }
@@ -2068,7 +2296,8 @@ MD_API void md_surfel_fuse_observations(
             SurfelElement sf{};
             sf.px = xw; sf.py = yw; sf.pz = std::max(0.0f, zw);
             sf.nx = nx_in; sf.ny = ny_in; sf.nz = nz_in;
-            sf.radius = rad_in;
+            sf.tux = tux_in; sf.tuy = tuy_in; sf.tuz = tuz_in;
+            sf.sigma_u = su_in; sf.sigma_v = sv_in;
             sf.weight = w_in;
             sf.z_bot_hint = zb_eff;
             sf.z_top_hint = zt_eff;
@@ -2078,6 +2307,7 @@ MD_API void md_surfel_fuse_observations(
             sf.bad_obs = 0;
             sf.pinned = init_mature ? 1 : 0;
             sf.cls_id = classify_surfel(sf);
+            sf.opacity_u8 = init_mature ? 248 : 196;
             std::memcpy(sf.rgb, rgb_3, 3);
             std::memcpy(sf.swatch_2x2, sw_2x2, 12);
             int new_idx = static_cast<int>(h->local_surfels.size());
@@ -2137,6 +2367,9 @@ MD_API int md_surfel_deform_poses(
             float rnx = sf.nx, rny = sf.ny;
             sf.nx = d.c * rnx - d.s * rny;
             sf.ny = d.s * rnx + d.c * rny;
+            float rtx = sf.tux, rty = sf.tuy;
+            sf.tux = d.c * rtx - d.s * rty;
+            sf.tuy = d.s * rtx + d.c * rty;
             ++deformed;
         }
     };
@@ -2389,7 +2622,9 @@ MD_API void md_surfel_splat_and_plan(
     h->cam_surfels_f32.clear();
     h->cam_surfels_widx.clear();
 
-    // 2. Splat active local 3D surfels into transient C-space grid + project 2D EWA ellipses (ZERO triangles)
+    // 2. Truncated 2sigma 2D Gaussian Splatting (2DGS) into C-space grid + anisotropic EWA ellipses (ZERO triangles)
+    const float s_reg2 = (0.35f * res) * (0.35f * res);
+
     for (size_t idx_s = 0; idx_s < h->local_surfels.size(); ++idx_s) {
         auto& sf = h->local_surfels[idx_s];
         int age = static_cast<int>(h->frame_counter) - static_cast<int>(sf.last_frame_id);
@@ -2399,16 +2634,50 @@ MD_API void md_surfel_splat_and_plan(
         int lj = floor_div_m(sf.py, res) - j0;
         if (li < 0 || li >= n || lj < 0 || lj >= n) continue;
 
-        float rad_splat = std::max(0.55f * res, sf.radius);
-        int li_lo = clampi(floor_div_m(sf.px - rad_splat, res) - i0, 0, n - 1);
-        int li_hi = clampi(floor_div_m(sf.px + rad_splat, res) - i0, 0, n - 1);
-        int lj_lo = clampi(floor_div_m(sf.py - rad_splat, res) - j0, 0, n - 1);
-        int lj_hi = clampi(floor_div_m(sf.py + rad_splat, res) - j0, 0, n - 1);
+        float tvx = sf.ny * sf.tuz - sf.nz * sf.tuy;
+        float tvy = sf.nz * sf.tux - sf.nx * sf.tuz;
+        float tvz = sf.nx * sf.tuy - sf.ny * sf.tux;
+        float tvn = std::sqrt(tvx * tvx + tvy * tvy + tvz * tvz);
+        if (tvn > 1e-6f) {
+            float inv_tvn = 1.0f / tvn;
+            tvx *= inv_tvn;
+            tvy *= inv_tvn;
+            tvz *= inv_tvn;
+        }
+
+        float su_vis = clampf(sf.sigma_u, 0.005f, 0.056f);
+        float sv_vis = clampf(sf.sigma_v, 0.005f, 0.044f);
+        bool is_obs_or_oh = (sf.z_bot_hint >= 0.055f || sf.pz >= 0.052f);
+        float su_cs = std::min(su_vis, is_obs_or_oh ? 0.026f : 0.042f);
+        float sv_cs = std::min(sv_vis, is_obs_or_oh ? 0.026f : 0.042f);
+        float su2 = su_cs * su_cs;
+        float sv2 = sv_cs * sv_cs;
+        float Sxx = su2 * sf.tux * sf.tux + sv2 * tvx * tvx + s_reg2;
+        float Sxy = su2 * sf.tux * sf.tuy + sv2 * tvx * tvy;
+        float Syy = su2 * sf.tuy * sf.tuy + sv2 * tvy * tvy + s_reg2;
+        float det = Sxx * Syy - Sxy * Sxy;
+        float inv_det = (det > 1e-12f) ? (1.0f / det) : 0.0f;
+        float Pxx = Syy * inv_det;
+        float Pxy = -Sxy * inv_det;
+        float Pyy = Sxx * inv_det;
+
+        float hx = std::max(0.55f * res, 2.0f * std::sqrt(Sxx));
+        float hy = std::max(0.55f * res, 2.0f * std::sqrt(Syy));
+        int li_lo = clampi(floor_div_m(sf.px - hx, res) - i0, 0, n - 1);
+        int li_hi = clampi(floor_div_m(sf.px + hx, res) - i0, 0, n - 1);
+        int lj_lo = clampi(floor_div_m(sf.py - hy, res) - j0, 0, n - 1);
+        int lj_hi = clampi(floor_div_m(sf.py + hy, res) - j0, 0, n - 1);
+
+        float op_scale = static_cast<float>(sf.opacity_u8) * (1.0f / 255.0f);
 
         if (sf.z_bot_hint >= 0.055f) {
             float ztop = std::max(sf.pz, sf.z_top_hint);
             for (int ii = li_lo; ii <= li_hi; ++ii) {
+                float dx = (i0 + ii + 0.5f) * res - sf.px;
                 for (int jj = lj_lo; jj <= lj_hi; ++jj) {
+                    float dy = (j0 + jj + 0.5f) * res - sf.py;
+                    float dM2 = dx * dx * Pxx + 2.0f * dx * dy * Pxy + dy * dy * Pyy;
+                    if (dM2 > 4.0f && !(ii == li && jj == lj)) continue;
                     int cidx = ii * n + jj;
                     h->stixel_v_grid[cidx] = 1;
                     h->ceil_zmin_grid[cidx] = std::min(h->ceil_zmin_grid[cidx], sf.z_bot_hint);
@@ -2419,7 +2688,11 @@ MD_API void md_surfel_splat_and_plan(
         } else if (sf.pz >= 0.052f) {
             float ztop = std::max(sf.pz, sf.z_top_hint);
             for (int ii = li_lo; ii <= li_hi; ++ii) {
+                float dx = (i0 + ii + 0.5f) * res - sf.px;
                 for (int jj = lj_lo; jj <= lj_hi; ++jj) {
+                    float dy = (j0 + jj + 0.5f) * res - sf.py;
+                    float dM2 = dx * dx * Pxx + 2.0f * dx * dy * Pxy + dy * dy * Pyy;
+                    if (dM2 > 4.0f && !(ii == li && jj == lj)) continue;
                     int cidx = ii * n + jj;
                     h->stixel_v_grid[cidx] = 1;
                     h->ceil_zmin_grid[cidx] = 0.0f;
@@ -2429,10 +2702,19 @@ MD_API void md_surfel_splat_and_plan(
             }
         } else {
             for (int ii = li_lo; ii <= li_hi; ++ii) {
+                float dx = (i0 + ii + 0.5f) * res - sf.px;
                 for (int jj = lj_lo; jj <= lj_hi; ++jj) {
+                    float dy = (j0 + jj + 0.5f) * res - sf.py;
+                    float dM2 = dx * dx * Pxx + 2.0f * dx * dy * Pxy + dy * dy * Pyy;
+                    bool is_cc = (ii == li && jj == lj);
+                    if (dM2 > 4.0f && !is_cc) continue;
+                    float dM2_use = (dM2 > 3.92f) ? 3.92f : dM2;
+                    float q = 1.0f - 0.25f * dM2_use;
+                    float g_trunc = q * q;
+                    float w_splat = sf.weight * std::max(0.03f, g_trunc * op_scale);
                     int cidx = ii * n + jj;
-                    h->z_floor_grid[cidx] += sf.weight * sf.pz;
-                    h->floor_w_grid[cidx] += sf.weight;
+                    h->z_floor_grid[cidx] += w_splat * sf.pz;
+                    h->floor_w_grid[cidx] += w_splat;
                     h->has_floor_grid[cidx] = 1;
                 }
             }
@@ -2445,33 +2727,29 @@ MD_API void md_surfel_splat_and_plan(
         float dyn_r = h->risk_grid[li * n + lj];
 
         int widx = static_cast<int>(h->world_surfels_kf.size());
-        const float sf_f[11] = {
-            sf.px, sf.py, sf.pz, sf.nx, sf.ny, sf.nz,
-            sf.radius, sf.z_bot_hint, std::max(sf.pz, sf.z_top_hint), hc_val, dyn_r
+        const float sf_f[15] = {
+            sf.px, sf.py, sf.pz,
+            sf.nx, sf.ny, sf.nz,
+            su_vis, sv_vis,
+            sf.tux, sf.tuy, sf.tuz,
+            sf.z_bot_hint, std::max(sf.pz, sf.z_top_hint), hc_val, dyn_r
         };
-        h->world_surfels_f32.insert(h->world_surfels_f32.end(), sf_f, sf_f + 11);
+        h->world_surfels_f32.insert(h->world_surfels_f32.end(), sf_f, sf_f + 15);
         uint8_t ut_c = static_cast<uint8_t>(std::min(255, static_cast<int>(sf.update_times)));
-        uint8_t uhead[6] = {cls_id, has_hc, ut_c, sf.rgb[0], sf.rgb[1], sf.rgb[2]};
-        h->world_surfels_u8.insert(h->world_surfels_u8.end(), uhead, uhead + 6);
+        uint8_t uhead[7] = {cls_id, has_hc, ut_c, sf.opacity_u8, sf.rgb[0], sf.rgb[1], sf.rgb[2]};
+        h->world_surfels_u8.insert(h->world_surfels_u8.end(), uhead, uhead + 7);
         h->world_surfels_u8.insert(h->world_surfels_u8.end(), sf.swatch_2x2, sf.swatch_2x2 + 12);
         h->world_surfels_kf.push_back(sf.attach_kf_id);
 
         float uc = 0.0f, vc = 0.0f;
         double xc = 0.0, yc = 0.0, d = 0.0;
         if (proj_cam_full(sf.px, sf.py, sf.pz, uc, vc, xc, yc, d)) {
-            double rx_ref = (std::fabs(sf.nz) < 0.90f) ? 0.0 : 1.0;
-            double ry_ref = 0.0;
-            double rz_ref = (std::fabs(sf.nz) < 0.90f) ? 1.0 : 0.0;
-            double t1x = ry_ref * sf.nz - rz_ref * sf.ny;
-            double t1y = rz_ref * sf.nx - rx_ref * sf.nz;
-            double t1z = rx_ref * sf.ny - ry_ref * sf.nx;
-            double t1n = std::sqrt(t1x * t1x + t1y * t1y + t1z * t1z) + 1e-9;
-            t1x = (t1x / t1n) * sf.radius;
-            t1y = (t1y / t1n) * sf.radius;
-            t1z = (t1z / t1n) * sf.radius;
-            double t2x = sf.ny * t1z - sf.nz * t1y;
-            double t2y = sf.nz * t1x - sf.nx * t1z;
-            double t2z = sf.nx * t1y - sf.ny * t1x;
+            double t1x = 3.0 * static_cast<double>(su_vis) * static_cast<double>(sf.tux);
+            double t1y = 3.0 * static_cast<double>(su_vis) * static_cast<double>(sf.tuy);
+            double t1z = 3.0 * static_cast<double>(su_vis) * static_cast<double>(sf.tuz);
+            double t2x = 3.0 * static_cast<double>(sv_vis) * static_cast<double>(tvx);
+            double t2y = 3.0 * static_cast<double>(sv_vis) * static_cast<double>(tvy);
+            double t2z = 3.0 * static_cast<double>(sv_vis) * static_cast<double>(tvz);
 
             double inv_d = 1.0 / d;
             double inv_d2 = inv_d * inv_d;
@@ -2486,13 +2764,13 @@ MD_API void md_surfel_splat_and_plan(
             jac_proj(t1x, t1y, t1z, du1, dv1);
             jac_proj(t2x, t2y, t2z, du2, dv2);
 
-            double A = du1 * du1 + du2 * du2;
+            double A = du1 * du1 + du2 * du2 + 0.35;
             double B = du1 * dv1 + du2 * dv2;
-            double C = dv1 * dv1 + dv2 * dv2;
+            double C = dv1 * dv1 + dv2 * dv2 + 0.35;
             double tr = A + C;
             double disc = std::sqrt(std::max(0.0, (A - C) * (A - C) + 4.0 * B * B));
-            float rx_px = clampf(static_cast<float>(std::sqrt(0.5 * (tr + disc))), 1.5f, 22.0f);
-            float ry_px = clampf(static_cast<float>(std::sqrt(std::max(0.5, 0.5 * (tr - disc)))), 0.9f, 22.0f);
+            float rx_px = clampf(static_cast<float>(std::sqrt(0.5 * (tr + disc))), 2.0f, 42.0f);
+            float ry_px = clampf(static_cast<float>(std::sqrt(std::max(0.4, 0.5 * (tr - disc)))), 1.4f, 36.0f);
             float rot = static_cast<float>(0.5 * std::atan2(2.0 * B, A - C));
             const float cs_f[5] = {uc, vc, rx_px, ry_px, rot};
             h->cam_surfels_f32.insert(h->cam_surfels_f32.end(), cs_f, cs_f + 5);
@@ -2951,16 +3229,16 @@ MD_API void md_surfel_splat_and_plan(
 
 MD_API void md_surfel_get_plan_buffers(
     void* handle,
-    float* out_world_surfels_f32_11, uint8_t* out_world_surfels_u8_18, int32_t* out_world_surfels_kf,
+    float* out_world_surfels_f32_15, uint8_t* out_world_surfels_u8_19, int32_t* out_world_surfels_kf,
     float* out_cam_surfels_f32_5, int32_t* out_cam_surfels_widx,
     float* out_path_xyz_f32, float* out_path_uv_f32,
     int* out_surfel_cls_5
 ) {
     auto* h = static_cast<MdSurfelMapHandle*>(handle);
-    if (!h->world_surfels_f32.empty() && out_world_surfels_f32_11)
-        std::memcpy(out_world_surfels_f32_11, h->world_surfels_f32.data(), h->world_surfels_f32.size() * sizeof(float));
-    if (!h->world_surfels_u8.empty() && out_world_surfels_u8_18)
-        std::memcpy(out_world_surfels_u8_18, h->world_surfels_u8.data(), h->world_surfels_u8.size());
+    if (!h->world_surfels_f32.empty() && out_world_surfels_f32_15)
+        std::memcpy(out_world_surfels_f32_15, h->world_surfels_f32.data(), h->world_surfels_f32.size() * sizeof(float));
+    if (!h->world_surfels_u8.empty() && out_world_surfels_u8_19)
+        std::memcpy(out_world_surfels_u8_19, h->world_surfels_u8.data(), h->world_surfels_u8.size());
     if (!h->world_surfels_kf.empty() && out_world_surfels_kf)
         std::memcpy(out_world_surfels_kf, h->world_surfels_kf.data(), h->world_surfels_kf.size() * sizeof(int32_t));
     if (!h->cam_surfels_f32.empty() && out_cam_surfels_f32_5)
@@ -2975,7 +3253,7 @@ MD_API void md_surfel_get_plan_buffers(
         int c[5] = {0, 0, 0, 0, 0};
         size_t m = h->world_surfels_kf.size();
         for (size_t i = 0; i < m; ++i) {
-            uint8_t k = h->world_surfels_u8[i * 18];
+            uint8_t k = h->world_surfels_u8[i * 19];
             if (k < 5) ++c[k];
         }
         std::memcpy(out_surfel_cls_5, c, sizeof(c));

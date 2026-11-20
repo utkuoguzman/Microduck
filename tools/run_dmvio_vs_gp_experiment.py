@@ -1658,6 +1658,14 @@ def run_experiment() -> dict:
             ate_base = math.hypot(base_pose.x - cur_gt.x, base_pose.y - cur_gt.y)
             ate_gp = math.hypot(gp_pose.x - cur_gt.x, gp_pose.y - cur_gt.y)
 
+            rm_strip = yolo26_flame.get("ring_map", {})
+            for _sf in rm_strip.get("world_surfels", []):
+                _sf.pop("swatch_2x2", None)
+                _sf.pop("hex", None)
+            for _cs in yolo26_flame.get("cam_surfels", []):
+                _cs.pop("swatch_2x2", None)
+                _cs.pop("hex", None)
+
             keyframes_data.append({
                 "kf": kf_idx,
                 "t_s": round(t_now, 2),
@@ -1666,6 +1674,10 @@ def run_experiment() -> dict:
                 "roll_deg": round(math.degrees(groll), 1),
                 "left_contact": bool(prev_left_stance),
                 "right_contact": bool(not prev_left_stance),
+                "cam_xpos": [round(float(v), 4) for v in cam_xpos],
+                "cam_xmat": [round(float(v), 5) for v in np.asarray(cam_xmat).reshape(9)],
+                "fx_160": round(float(fx_cam), 2),
+                "fy_160": round(float(fy_cam), 2),
                 "scale_base": round(scale_dmvio_only, 3),
                 "scale_gp": round(scale_dmvio_gp, 3),
                 "photo_rmse_base": round(float(np.mean(photo_errs_base)), 2),
@@ -1761,9 +1773,17 @@ def run_experiment() -> dict:
             if "pi_zero_w_320x240_ms" in last_mg:
                 last_mg["pi_zero_w_320x240_ms"]["measured_bcm2835_numpy_fp32_ms"] = live_ht.get("pi_silicon_fp32_ms", 503.45)
         summary["pi_hil_telemetry"] = live_ht
+        ws_list = last_rm.get("world_surfels", [])
+        r3s_cm = sorted([300.0 * float(sf.get("sigma_uv", [0.012, 0.012])[0]) for sf in ws_list])
+        r3s_stats = (
+            [round(r3s_cm[0], 2), round(r3s_cm[len(r3s_cm) // 2], 2), round(r3s_cm[-1], 2)]
+            if r3s_cm
+            else [0.0, 0.0, 0.0]
+        )
         summary["unified_3d_surfel_summary"] = {
-            "surfel_3d_mode": last_rm.get("surfel_3d_mode", "DENSE_3D_SURFELS_ZERO_TRIANGLES"),
-            "n_world_surfels": len(last_rm.get("world_surfels", [])),
+            "surfel_3d_mode": last_rm.get("surfel_3d_mode", "TRUNCATED_2D_GAUSSIAN_SPLATS_ZERO_TRIANGLES"),
+            "n_world_surfels": len(ws_list),
+            "splat_3sigma_radius_cm_min_med_max": r3s_stats,
             "n_overhang_surfels": int(last_rm.get("surfel_counts", {}).get("overhang", 0)),
             "n_inactive_surfels": int(last_rm.get("n_inactive_surfels", 0)),
             "n_pruned_outliers": int(last_rm.get("n_pruned_outliers", 0)),
@@ -1771,7 +1791,7 @@ def run_experiment() -> dict:
         }
         mg_f = last_mg.get("flops_320x240", {})
         mg_pi = last_mg.get("pi_zero_w_320x240_ms", {})
-        print(f"  [YOLO26-Microduck Pi Zero 2W Middle-Ground + Full Un-Cut Benchmark + Real-Time 3D Dense Surfel Mapping (0 Tris)]")
+        print(f"  [YOLO26-Microduck Pi Zero 2W Middle-Ground + Full Un-Cut Benchmark + Real-Time Truncated 2DGS Mapping (2-sigma, 0 Tris)]")
         print(f"  * Checkpoints Loaded    : yolo26n-depth.pt + yolo26n-seg.pt + yolo26n-pose.pt")
         print(
             f"  * Pi Zero Middle-Ground : {yolo26_mt.middle_ground_params:,} params | "
@@ -1802,7 +1822,8 @@ def run_experiment() -> dict:
         print(f"  * Step 1 (Map 3 Bump)   : status={last_col.get('status')} | last_assigned={last_col.get('last_assigned_map')} (total_hits={last_col.get('total_collisions')})")
         print(f"  * Steps 4 & 6 Imprint   : mode={last_imp.get('mode')} | mother_bound={last_imp.get('mother_associated')} | event={last_imp.get('last_event')}")
         print(
-            f"  * Map 1 (3D Surfels)    : {len(last_rm.get('world_surfels', []))} 3D Surfels (0 Tris) | "
+            f"  * Map 1 (Truncated 2DGS): {len(ws_list)} 2DGS Splats (3-sigma, 0 Tris) | "
+            f"3sigma_rad=[{r3s_stats[0]:.1f}..{r3s_stats[1]:.1f}..{r3s_stats[2]:.1f}]cm | "
             f"overhang={last_rm.get('surfel_counts', {}).get('overhang', 0)}, "
             f"inactive={last_rm.get('n_inactive_surfels', 0)}, pruned={last_rm.get('n_pruned_outliers', 0)}, "
             f"head_blocked={last_rm.get('n_overhang_blocked_cells', 0)} | "
@@ -2058,7 +2079,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <div class="card" style="border-color:rgba(56,189,248,0.5);">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px; gap:6px; flex-wrap:wrap;">
           <h2 style="font-size:14px; font-weight:700; margin:0;">
-            🌐 TUM `DM-VIO` Pangolin 3D + Dense 3D Surfel Map (0 Tris)
+            🌐 TUM `DM-VIO` Pangolin 3D + `hbb1` 2D Gaussian Splatting (0 Tris)
           </h2>
           <div style="display:flex; align-items:center; gap:4px;">
             <span class="badge" style="color:#38bdf8;" id="lbl-ring-badge">L-Drag:Orbit | R-Drag:Pan | Wheel:Zoom</span>
@@ -2071,7 +2092,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div style="display:grid; grid-template-columns:1fr 1fr; gap:4px 8px; padding:6px 8px; margin-bottom:6px; background:rgba(15,23,42,0.92); border:1px solid #334155; border-radius:6px; font-size:11px;">
           <div style="display:flex; align-items:center; gap:6px;">
             <span style="display:inline-block; width:12px; height:12px; border-radius:3px; background:#38bdf8; border:1px solid #bae6fd; flex-shrink:0;"></span>
-            <span><b style="color:#38bdf8;">1. Static Map (Map 1):</b> True 3D Dense Surfels (0 Tris)</span>
+            <span><b style="color:#38bdf8;">1. Static Map (Map 1):</b> `hbb1` Ray-Splat 2DGS (3σ, 0 Tris)</span>
           </div>
           <div style="display:flex; align-items:center; gap:6px;">
             <span style="display:inline-block; width:12px; height:12px; border-radius:3px; background:#f97316; border:1px solid #fed7aa; flex-shrink:0;"></span>
@@ -2089,10 +2110,18 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <canvas id="cv-pangolin" width="440" height="275" style="cursor:grab;"></canvas>
         <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:6px; margin-top:6px; font-size:11.5px;">
           <span style="color:#94a3b8;">Trajectories: <b style="color:#f8fafc;">White Dashed=GT</b> · <b style="color:#f87171;">Red=DM-VIO</b> · <b style="color:#4ade80;">Green=GP-SE(3)</b></span>
-          <label style="cursor:pointer; color:#cbd5e1;" title="Toggle between pure 4-color Map Legend coloring (Cyan=Static Map 1) vs Step 3 Camera-Sampled 2x2 RGB Texture Swatches on Map 1 3D surfels">
-            <input type="checkbox" id="chk-pangolin-rgb-tex" checked onchange="renderAll()" />
-            <b>Show 3D Surfel RGB Texture</b>
-          </label>
+          <div style="display:flex; align-items:center; gap:8px;">
+            <select id="sel-2dgs-mode" onchange="renderAll()" style="background:#0f172a; color:#38bdf8; border:1px solid #334155; border-radius:4px; padding:2px 6px; font-size:11px; font-weight:600;">
+              <option value="0">🎨 2DGS Radiance (RGB)</option>
+              <option value="1">🧭 2DGS Normals (hbb1)</option>
+              <option value="2">📏 2DGS Surfels Depth</option>
+              <option value="3">⭕ 2DGS 1σ/2σ Disks</option>
+            </select>
+            <label style="cursor:pointer; color:#cbd5e1;" title="Toggle between pure 4-color Map Legend coloring (Cyan=Static Map 1) vs Step 3 Camera-Sampled 2DGS Splat RGB Color">
+              <input type="checkbox" id="chk-pangolin-rgb-tex" checked onchange="renderAll()" />
+              <b>Show 2DGS Splat RGB Color</b>
+            </label>
+          </div>
         </div>
       </div>
 
@@ -2117,18 +2146,18 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     <!-- Middle Row: Upgraded Multi-Head YOLO26 Inference Windows Showing ALL Inference Results -->
     <div class="grid-2">
-      <!-- WINDOW 1: HEAD 1 (YOLO26n-Depth 256-Byte LUT) + STEP 2 (2-Step Thin-Lens DfD) + STEP 3 (3D Surfel RGB Swatches) -->
+      <!-- WINDOW 1: HEAD 1 (YOLO26n-Depth 256-Byte LUT) + STEP 2 (2-Step Thin-Lens DfD) + STEP 3 (2DGS Splats) -->
       <div class="card" style="border-color:#0284c7;">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
           <h2 style="font-size:14px; font-weight:700; margin:0; color:#38bdf8;">
-            🧠 YOLO26 Inference Window 1 — `Head 1: yolo26n-depth` + `Step 2: 2-Step DfD` + `Step 3: 3D Surfels RGB`
+            🧠 YOLO26 Inference Window 1 — `Head 1: yolo26n-depth` + `Step 2: 2-Step DfD` + `Step 3: 2DGS Splats`
           </h2>
           <div style="display:flex; gap:6px; align-items:center;">
             <span class="badge" id="win-depth-badge">Lq:[14..233] | α=1.00</span>
           </div>
         </div>
         <p style="font-size:11.5px; opacity:0.85; margin:0 0 6px 0;">
-          <b>Pane 1A:</b> `16×12` Log-Depth LUT `q_u8` &amp; Calibrated Metric Depth `d_m` (m). <b>Pane 1B:</b> Standalone `2-Step Thin-Lens DfD` (`d_near=0.35m` &amp; `d_far=1.10m` Focus Frames + DfD Metric Depth `d_dfd`). <b>Pane 1C:</b> Projected 3D EWA Surfel Splats (0 Tris) w/ `2×2` RGB Swatches.
+          <b>Pane 1A:</b> `16×12` Log-Depth LUT `q_u8` &amp; Calibrated Metric Depth `d_m` (m). <b>Pane 1B:</b> Standalone `2-Step Thin-Lens DfD` (`d_near=0.35m` &amp; `d_far=1.10m` Focus Frames + DfD Metric Depth `d_dfd`). <b>Pane 1C:</b> WebGL2 `hbb1` Perspective Ray-Splat 2DGS Reconstruction (3σ, 0 Tris).
         </p>
         <canvas id="cv-win-depth" width="640" height="258"></canvas>
       </div>
@@ -2603,32 +2632,411 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       renderAll();
     }
 
-    function drawWorldSurfel3D(ctx, surf, pc, proj3D, blendRgbTex, alpha = 0.90) {
+    let _2dgsGlState = null;
+
+    function get2DGSRasterizer() {
+      if (_2dgsGlState !== null) return _2dgsGlState;
+      const cv = document.createElement('canvas');
+      const gl = cv.getContext('webgl2', {
+        alpha: true,
+        premultipliedAlpha: true,
+        depth: false,
+        antialias: false,
+        preserveDrawingBuffer: true,
+      });
+      if (!gl) {
+        _2dgsGlState = false;
+        return false;
+      }
+      const vsSrc = `#version 300 es
+precision highp float;
+layout(location=0) in vec2 a_quad;
+layout(location=1) in vec4 a_pos_op;
+layout(location=2) in vec4 a_tu;
+layout(location=3) in vec4 a_tv;
+layout(location=4) in vec4 a_nrm;
+layout(location=5) in vec4 a_col;
+
+uniform vec2 u_vp;
+uniform float u_cx;
+uniform float u_cy;
+uniform float u_fx;
+uniform float u_fy;
+uniform float u_dpr;
+uniform vec3 u_cam_pos;
+uniform vec3 u_cam_right;
+uniform vec3 u_cam_up;
+uniform vec3 u_cam_fwd;
+
+flat out vec3 v_pc;
+flat out vec3 v_ac;
+flat out vec3 v_bc;
+flat out vec3 v_nrm_w;
+flat out vec4 v_col;
+flat out vec2 v_center_px;
+flat out float v_opacity;
+
+void main() {
+  vec3 dp = a_pos_op.xyz - u_cam_pos;
+  vec3 pc = vec3(dot(dp, u_cam_right), dot(dp, u_cam_up), dot(dp, u_cam_fwd));
+  if (pc.z <= 0.08) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+  vec3 ac = vec3(dot(a_tu.xyz, u_cam_right), dot(a_tu.xyz, u_cam_up), dot(a_tu.xyz, u_cam_fwd));
+  vec3 bc = vec3(dot(a_tv.xyz, u_cam_right), dot(a_tv.xyz, u_cam_up), dot(a_tv.xyz, u_cam_fwd));
+
+  float xc = u_cx + u_fx * (pc.x / pc.z);
+  float yc = u_cy - u_fy * (pc.y / pc.z);
+
+  vec2 bmin = vec2(xc, yc);
+  vec2 bmax = vec2(xc, yc);
+  for (int sx = -1; sx <= 1; sx += 2) {
+    for (int sy = -1; sy <= 1; sy += 2) {
+      vec3 qc = pc + float(sx) * 3.0 * ac + float(sy) * 3.0 * bc;
+      float qz = max(0.06, qc.z);
+      float qx = u_cx + u_fx * (qc.x / qz);
+      float qy = u_cy - u_fy * (qc.y / qz);
+      bmin = min(bmin, vec2(qx, qy));
+      bmax = max(bmax, vec2(qx, qy));
+    }
+  }
+  float pad = 2.5 * u_dpr;
+  bmin -= vec2(pad);
+  bmax += vec2(pad);
+  if (bmax.x < 0.0 || bmin.x > u_vp.x || bmax.y < 0.0 || bmin.y > u_vp.y) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+  bmin = clamp(bmin, vec2(-32.0), u_vp + vec2(32.0));
+  bmax = clamp(bmax, vec2(-32.0), u_vp + vec2(32.0));
+
+  vec2 xp_yp = mix(bmin, bmax, 0.5 * a_quad + 0.5);
+  gl_Position = vec4(2.0 * (xp_yp.x / u_vp.x) - 1.0, 1.0 - 2.0 * (xp_yp.y / u_vp.y), 0.0, 1.0);
+
+  v_pc = pc;
+  v_ac = ac;
+  v_bc = bc;
+  v_center_px = vec2(xc, yc);
+  v_nrm_w = a_nrm.xyz;
+  v_col = a_col;
+  v_opacity = a_pos_op.w;
+}`;
+
+      const fsSrc = `#version 300 es
+precision highp float;
+uniform vec2 u_vp;
+uniform float u_cx;
+uniform float u_cy;
+uniform float u_fx;
+uniform float u_fy;
+uniform float u_filter_inv_sq;
+uniform int u_mode;
+uniform vec3 u_cam_right;
+uniform vec3 u_cam_up;
+uniform vec3 u_cam_fwd;
+
+flat in vec3 v_pc;
+flat in vec3 v_ac;
+flat in vec3 v_bc;
+flat in vec3 v_nrm_w;
+flat in vec4 v_col;
+flat in vec2 v_center_px;
+flat in float v_opacity;
+
+out vec4 fragColor;
+
+void main() {
+  float xp = gl_FragCoord.x;
+  float yp = u_vp.y - gl_FragCoord.y;
+  float rx = (xp - u_cx) / u_fx;
+  float ry = (u_cy - yp) / u_fy;
+
+  // Exact hbb1/2d-gaussian-splatting (SIGGRAPH 2024) ray-splat plane intersection
+  vec3 hu = vec3(v_ac.x - rx * v_ac.z, v_bc.x - rx * v_bc.z, v_pc.x - rx * v_pc.z);
+  vec3 hv = vec3(v_ac.y - ry * v_ac.z, v_bc.y - ry * v_bc.z, v_pc.y - ry * v_pc.z);
+  float det = hu.x * hv.y - hu.y * hv.x;
+  float rho3d = 1e6;
+  float z_hit = v_pc.z;
+  if (abs(det) > 1e-7) {
+    float inv_det = 1.0 / det;
+    float u = (hu.y * hv.z - hu.z * hv.y) * inv_det;
+    float v = (hu.z * hv.x - hu.x * hv.z) * inv_det;
+    float zh = v_pc.z + u * v_ac.z + v * v_bc.z;
+    if (zh > 0.05) {
+      rho3d = u * u + v * v;
+      z_hit = zh;
+    }
+  }
+
+  vec2 dpx = vec2(xp, yp) - v_center_px;
+  float rho2d = u_filter_inv_sq * dot(dpx, dpx);
+  float rho = min(rho3d, rho2d);
+  if (u_mode == 3) {
+    if (rho3d > 4.3) discard;
+    rho = rho3d;
+  } else {
+    if (rho > 9.0) discard;
+  }
+
+  float G = exp(-0.5 * rho);
+  float alpha = min(0.99, v_opacity * G);
+  if (alpha < (1.0 / 255.0)) discard;
+
+  vec3 rayDirW = normalize(rx * u_cam_right + ry * u_cam_up + u_cam_fwd);
+  vec3 nw = normalize(v_nrm_w);
+  if (dot(nw, rayDirW) > 0.0) nw = -nw;
+
+  vec3 col;
+  if (u_mode == 1) {
+    col = 0.5 * nw + 0.5;
+  } else if (u_mode == 2) {
+    float tx = clamp((z_hit - 0.25) / 2.20, 0.0, 1.0);
+    col = clamp(vec3(1.5 - abs(4.0 * tx - 3.0), 1.5 - abs(4.0 * tx - 2.0), 1.5 - abs(4.0 * tx - 1.0)), 0.0, 1.0);
+  } else {
+    vec3 viewDir = -rayDirW;
+    vec3 lightDir = normalize(vec3(0.32, -0.28, 0.90));
+    vec3 halfVec = normalize(viewDir + lightDir);
+    float diff = 0.82 + 0.18 * max(0.0, dot(nw, lightDir));
+    float spec = 0.07 * pow(max(0.0, dot(nw, halfVec)), 14.0);
+    col = clamp(v_col.rgb * diff + vec3(spec), 0.0, 1.0);
+    if (v_col.a > 3.5 && rho3d > 3.2) {
+      col = mix(col, vec3(0.75, 0.52, 0.99), 0.48);
+    }
+    if (u_mode == 3) {
+      float r3 = sqrt(rho3d);
+      if (abs(r3 - 1.0) < 0.08) col = mix(col, vec3(0.98, 0.99, 1.0), 0.68);
+      else if (abs(r3 - 2.0) < 0.08) col = mix(col, vec3(0.22, 0.74, 0.97), 0.72);
+    }
+  }
+  fragColor = vec4(col * alpha, alpha);
+}`;
+
+      const compileSh = (tp, src) => {
+        const s = gl.createShader(tp);
+        gl.shaderSource(s, src);
+        gl.compileShader(s);
+        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+          gl.deleteShader(s);
+          return null;
+        }
+        return s;
+      };
+      const vs = compileSh(gl.VERTEX_SHADER, vsSrc);
+      const fs = compileSh(gl.FRAGMENT_SHADER, fsSrc);
+      if (!vs || !fs) {
+        _2dgsGlState = false;
+        return false;
+      }
+      const prog = gl.createProgram();
+      gl.attachShader(prog, vs);
+      gl.attachShader(prog, fs);
+      gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        _2dgsGlState = false;
+        return false;
+      }
+
+      const vao = gl.createVertexArray();
+      gl.bindVertexArray(vao);
+      const quadBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+      const instBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
+      const stride = 20 * 4;
+      for (let loc = 1; loc <= 5; loc++) {
+        gl.enableVertexAttribArray(loc);
+        gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, stride, (loc - 1) * 16);
+        gl.vertexAttribDivisor(loc, 1);
+      }
+      gl.bindVertexArray(null);
+
+      _2dgsGlState = {
+        cv, gl, prog, vao, instBuf,
+        f32: new Float32Array(2048 * 20),
+        u_vp: gl.getUniformLocation(prog, 'u_vp'),
+        u_cx: gl.getUniformLocation(prog, 'u_cx'),
+        u_cy: gl.getUniformLocation(prog, 'u_cy'),
+        u_fx: gl.getUniformLocation(prog, 'u_fx'),
+        u_fy: gl.getUniformLocation(prog, 'u_fy'),
+        u_dpr: gl.getUniformLocation(prog, 'u_dpr'),
+        u_filter_inv_sq: gl.getUniformLocation(prog, 'u_filter_inv_sq'),
+        u_mode: gl.getUniformLocation(prog, 'u_mode'),
+        u_cam_pos: gl.getUniformLocation(prog, 'u_cam_pos'),
+        u_cam_right: gl.getUniformLocation(prog, 'u_cam_right'),
+        u_cam_up: gl.getUniformLocation(prog, 'u_cam_up'),
+        u_cam_fwd: gl.getUniformLocation(prog, 'u_cam_fwd'),
+      };
+      return _2dgsGlState;
+    }
+
+    function render2DGSWebGL(surfels, cam, mode, blendRgbTex, W, H) {
+      const st = get2DGSRasterizer();
+      if (!st || !surfels || surfels.length === 0) return null;
+      const dpr = 2.0;
+      const pw = Math.round(W * dpr), ph = Math.round(H * dpr);
+      if (st.cv.width !== pw || st.cv.height !== ph) {
+        st.cv.width = pw;
+        st.cv.height = ph;
+      }
+      const { gl, prog, vao, instBuf } = st;
+      const { camPos, eRight, eUp, eFwd, cx, cy, fx, fy } = cam;
+
+      const ordered = [];
+      for (let i = 0; i < surfels.length; i++) {
+        const sf = surfels[i];
+        if (!sf.xyz || sf.xyz.length < 3) continue;
+        const dx = sf.xyz[0] - camPos[0], dy = sf.xyz[1] - camPos[1], dz = sf.xyz[2] - camPos[2];
+        const pz = dx * eFwd[0] + dy * eFwd[1] + dz * eFwd[2];
+        if (pz > 0.08) ordered.push({ sf, pz });
+      }
+      if (ordered.length === 0) return null;
+      ordered.sort((a, b) => b.pz - a.pz);
+
+      const n = ordered.length;
+      if (st.f32.length < n * 20) st.f32 = new Float32Array(Math.max(n, 4096) * 20);
+      const buf = st.f32;
+      for (let i = 0; i < n; i++) {
+        const sf = ordered[i].sf;
+        const xyz = sf.xyz;
+        const nrm = sf.normal || [0, 0, 1];
+        let nx = nrm[0], ny = nrm[1], nz = nrm[2];
+        const nn = Math.hypot(nx, ny, nz) || 1.0;
+        nx /= nn; ny /= nn; nz /= nn;
+
+        const suv = sf.sigma_uv;
+        const fbR = Math.max(0.014, sf.radius || 0.025);
+        const su = (suv && suv.length >= 2) ? Math.max(0.005, suv[0]) : 0.5 * fbR;
+        const sv = (suv && suv.length >= 2) ? Math.max(0.005, suv[1]) : 0.5 * fbR;
+
+        let tu0 = 0.0, tu1 = 0.0, tu2 = 0.0, tun = 0.0;
+        if (sf.tangent_u && sf.tangent_u.length >= 3) {
+          const dn = sf.tangent_u[0] * nx + sf.tangent_u[1] * ny + sf.tangent_u[2] * nz;
+          tu0 = sf.tangent_u[0] - dn * nx;
+          tu1 = sf.tangent_u[1] - dn * ny;
+          tu2 = sf.tangent_u[2] - dn * nz;
+          tun = Math.hypot(tu0, tu1, tu2);
+        }
+        if (tun < 1e-4) {
+          const rxRef = Math.abs(nz) < 0.90 ? 0.0 : 1.0;
+          const rzRef = Math.abs(nz) < 0.90 ? 1.0 : 0.0;
+          tu0 = -rzRef * ny;
+          tu1 = rzRef * nx - rxRef * nz;
+          tu2 = rxRef * ny;
+          tun = Math.hypot(tu0, tu1, tu2) || 1.0;
+        }
+        tu0 /= tun; tu1 /= tun; tu2 /= tun;
+        let tv0 = ny * tu2 - nz * tu1;
+        let tv1 = nz * tu0 - nx * tu2;
+        let tv2 = nx * tu1 - ny * tu0;
+        const tvn = Math.hypot(tv0, tv1, tv2) || 1.0;
+        tv0 /= tvn; tv1 /= tvn; tv2 /= tvn;
+
+        const cls = sf.cls || 'flat';
+        const clsId = cls === 'overhang' ? 4.0 : (cls === 'obstacle' ? 3.0 : (cls === 'step' ? 2.0 : (cls === 'ramp' ? 1.0 : 0.0)));
+        const zVal = sf.z_top_m !== undefined ? Math.max(xyz[2], sf.z_top_m) : xyz[2];
+        let op = Math.max(0.32, Math.min(0.98, sf.opacity !== undefined ? sf.opacity : 0.92));
+
+        let rC = 0.22, gC = 0.74, bC = 0.97;
+        if (blendRgbTex && sf.rgb) {
+          rC = sf.rgb[0] / 255.0;
+          gC = sf.rgb[1] / 255.0;
+          bC = sf.rgb[2] / 255.0;
+        } else {
+          if (cls === 'overhang') { rC = 0.66; gC = 0.33; bC = 0.97; }
+          else if (cls === 'obstacle') {
+            if (zVal >= 0.22) { rC = 0.22; gC = 0.74; bC = 0.97; }
+            else { rC = 0.05; gC = 0.65; bC = 0.91; }
+          } else if (cls === 'step' || cls === 'ramp') { rC = 0.22; gC = 0.74; bC = 0.97; }
+          else { rC = 0.13; gC = 0.61; bC = 0.84; op *= 0.80; }
+        }
+
+        const off = i * 20;
+        buf[off + 0] = xyz[0]; buf[off + 1] = xyz[1]; buf[off + 2] = xyz[2]; buf[off + 3] = op;
+        buf[off + 4] = tu0 * su; buf[off + 5] = tu1 * su; buf[off + 6] = tu2 * su; buf[off + 7] = 0.0;
+        buf[off + 8] = tv0 * sv; buf[off + 9] = tv1 * sv; buf[off + 10] = tv2 * sv; buf[off + 11] = 0.0;
+        buf[off + 12] = nx; buf[off + 13] = ny; buf[off + 14] = nz; buf[off + 15] = 0.0;
+        buf[off + 16] = rC; buf[off + 17] = gC; buf[off + 18] = bC; buf[off + 19] = clsId;
+      }
+
+      gl.viewport(0, 0, pw, ph);
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.CULL_FACE);
+      gl.enable(gl.BLEND);
+      gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.clearColor(0.0, 0.0, 0.0, 0.0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+
+      gl.useProgram(prog);
+      gl.uniform2f(st.u_vp, pw, ph);
+      gl.uniform1f(st.u_cx, cx * dpr);
+      gl.uniform1f(st.u_cy, cy * dpr);
+      gl.uniform1f(st.u_fx, fx * dpr);
+      gl.uniform1f(st.u_fy, fy * dpr);
+      gl.uniform1f(st.u_dpr, dpr);
+      gl.uniform1f(st.u_filter_inv_sq, 2.0 / (dpr * dpr));
+      gl.uniform1i(st.u_mode, mode | 0);
+      gl.uniform3f(st.u_cam_pos, camPos[0], camPos[1], camPos[2]);
+      gl.uniform3f(st.u_cam_right, eRight[0], eRight[1], eRight[2]);
+      gl.uniform3f(st.u_cam_up, eUp[0], eUp[1], eUp[2]);
+      gl.uniform3f(st.u_cam_fwd, eFwd[0], eFwd[1], eFwd[2]);
+
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, buf.subarray(0, n * 20), gl.DYNAMIC_DRAW);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
+      gl.bindVertexArray(null);
+      return st.cv;
+    }
+
+    function drawWorldSurfel3D(ctx, surf, pc, proj3D, blendRgbTex, alpha = 0.94) {
       const xyz = surf.xyz || [0, 0, 0];
       const nrm = surf.normal || [0, 0, 1];
       const nx = nrm[0], ny = nrm[1], nz = nrm[2];
-      const r = Math.max(0.015, surf.radius || 0.025);
-      // Orthogonal tangent frame (t1, t2) on the surfel plane perpendicular to normal (nx, ny, nz)
-      const rxRef = Math.abs(nz) < 0.90 ? 0.0 : 1.0;
-      const ryRef = 0.0;
-      const rzRef = Math.abs(nz) < 0.90 ? 1.0 : 0.0;
-      let t1x = ryRef * nz - rzRef * ny;
-      let t1y = rzRef * nx - rxRef * nz;
-      let t1z = rxRef * ny - ryRef * nx;
-      const t1n = Math.hypot(t1x, t1y, t1z) || 1.0;
-      t1x = (t1x / t1n) * r;
-      t1y = (t1y / t1n) * r;
-      t1z = (t1z / t1n) * r;
-      const t2x = ny * t1z - nz * t1y;
-      const t2y = nz * t1x - nx * t1z;
-      const t2z = nx * t1y - ny * t1x;
+      const suv = surf.sigma_uv;
+      const fallbackR = Math.max(0.015, surf.radius || 0.025);
+      const su = (suv && suv.length >= 2) ? Math.max(0.005, suv[0]) : 0.5 * fallbackR;
+      const sv = (suv && suv.length >= 2) ? Math.max(0.005, suv[1]) : 0.5 * fallbackR;
+      const r3u = 3.0 * su;
+      const r3v = 3.0 * sv;
+
+      // Orthogonal tangent frame (tu, tv) on the splat plane perpendicular to normal (nx, ny, nz)
+      let tu0 = 0.0, tu1 = 0.0, tu2 = 0.0, tun = 0.0;
+      if (surf.tangent_u && surf.tangent_u.length >= 3) {
+        const dotN = surf.tangent_u[0] * nx + surf.tangent_u[1] * ny + surf.tangent_u[2] * nz;
+        tu0 = surf.tangent_u[0] - dotN * nx;
+        tu1 = surf.tangent_u[1] - dotN * ny;
+        tu2 = surf.tangent_u[2] - dotN * nz;
+        tun = Math.hypot(tu0, tu1, tu2);
+      }
+      if (tun < 1e-4) {
+        const rxRef = Math.abs(nz) < 0.90 ? 0.0 : 1.0;
+        const ryRef = 0.0;
+        const rzRef = Math.abs(nz) < 0.90 ? 1.0 : 0.0;
+        tu0 = ryRef * nz - rzRef * ny;
+        tu1 = rzRef * nx - rxRef * nz;
+        tu2 = rxRef * ny - ryRef * nx;
+        tun = Math.hypot(tu0, tu1, tu2) || 1.0;
+      }
+      tu0 /= tun; tu1 /= tun; tu2 /= tun;
+      const t1x = tu0 * r3u, t1y = tu1 * r3u, t1z = tu2 * r3u;
+
+      let tv0 = ny * tu2 - nz * tu1;
+      let tv1 = nz * tu0 - nx * tu2;
+      let tv2 = nx * tu1 - ny * tu0;
+      const tvn = Math.hypot(tv0, tv1, tv2) || 1.0;
+      const t2x = (tv0 / tvn) * r3v, t2y = (tv1 / tvn) * r3v, t2z = (tv2 / tvn) * r3v;
 
       const p1 = proj3D(xyz[0] + t1x, xyz[1] + t1y, xyz[2] + t1z);
       const p2 = proj3D(xyz[0] + t2x, xyz[1] + t2y, xyz[2] + t2z);
       let u1x = p1[0] - pc[0], u1y = p1[1] - pc[1];
       let u2x = p2[0] - pc[0], u2y = p2[1] - pc[1];
 
-      // Prevent degenerate edge-on surfels from collapsing to zero area
+      // Prevent degenerate edge-on splats from collapsing to zero area
       const det = u1x * u2y - u1y * u2x;
       const u1Len = Math.hypot(u1x, u1y);
       const u2Len = Math.hypot(u2x, u2y);
@@ -2647,54 +3055,51 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const cls = surf.cls || 'flat';
       const zVal = surf.z_top_m !== undefined ? Math.max(xyz[2], surf.z_top_m) : xyz[2];
       const shade = 0.72 + 0.28 * Math.max(-1.0, Math.min(1.0, 0.35 * nx - 0.35 * ny + 0.87 * Math.abs(nz)));
-      const edgeCol = cls === 'overhang' ? '#c084fc' : (cls === 'obstacle' ? (zVal >= 0.22 ? '#f8fafc' : '#7dd3fc') : (cls === 'step' || cls === 'ramp' ? '#38bdf8' : 'rgba(56, 189, 248, 0.72)'));
+      const op = Math.max(0.28, Math.min(0.97, (surf.opacity !== undefined ? surf.opacity : 0.90) * alpha));
+
+      let rC = 56, gC = 189, bC = 248, effOp = op;
+      if (blendRgbTex && surf.rgb) {
+        rC = Math.min(255, Math.round(surf.rgb[0] * shade));
+        gC = Math.min(255, Math.round(surf.rgb[1] * shade));
+        bC = Math.min(255, Math.round(surf.rgb[2] * shade));
+      } else {
+        if (cls === 'overhang') {
+          rC = 168; gC = 85; bC = 247;
+        } else if (cls === 'obstacle') {
+          if (zVal >= 0.22) { rC = 56; gC = 189; bC = 248; }
+          else { rC = 14; gC = 165; bC = 233; }
+        } else if (cls === 'step' || cls === 'ramp') {
+          rC = 56; gC = 189; bC = 248;
+        } else {
+          rC = 34; gC = 155; bC = 215;
+          effOp = op * 0.72;
+        }
+      }
 
       ctx.save();
       ctx.transform(u1x, u1y, u2x, u2y, pc[0], pc[1]);
-      if (blendRgbTex && (surf.swatch_2x2 || surf.rgb)) {
-        const fb = surf.rgb || [56, 189, 248];
-        const sw = surf.swatch_2x2;
-        const c00 = (sw && sw[0] && sw[0][0]) ? sw[0][0] : fb;
-        const c01 = (sw && sw[0] && sw[0][1]) ? sw[0][1] : [Math.max(0, fb[0] - 20), Math.max(0, fb[1] - 20), Math.max(0, fb[2] - 20)];
-        const c10 = (sw && sw[1] && sw[1][0]) ? sw[1][0] : [Math.min(255, fb[0] + 18), Math.min(255, fb[1] + 18), Math.min(255, fb[2] + 18)];
-        const c11 = (sw && sw[1] && sw[1][1]) ? sw[1][1] : fb;
-        const quads = [
-          [0, Math.PI * 0.5, c00],
-          [Math.PI * 0.5, Math.PI, c01],
-          [Math.PI, Math.PI * 1.5, c10],
-          [Math.PI * 1.5, Math.PI * 2.0, c11],
-        ];
-        for (const [a0, a1, rgb] of quads) {
-          const rC = Math.min(255, Math.round(rgb[0] * shade));
-          const gC = Math.min(255, Math.round(rgb[1] * shade));
-          const bC = Math.min(255, Math.round(rgb[2] * shade));
-          ctx.fillStyle = `rgba(${rC}, ${gC}, ${bC}, ${alpha})`;
-          ctx.beginPath();
-          ctx.moveTo(0, 0);
-          ctx.arc(0, 0, 1.0, a0, a1);
-          ctx.closePath();
-          ctx.fill();
-        }
-      } else {
-        if (cls === 'overhang') {
-          ctx.fillStyle = 'rgba(168, 85, 247, 0.85)';
-        } else if (cls === 'obstacle') {
-          ctx.fillStyle = zVal >= 0.22 ? 'rgba(56, 189, 248, 0.88)' : 'rgba(14, 165, 233, 0.78)';
-        } else if (cls === 'step' || cls === 'ramp') {
-          ctx.fillStyle = 'rgba(56, 189, 248, 0.52)';
-        } else {
-          ctx.fillStyle = 'rgba(56, 189, 248, 0.25)';
-        }
-        ctx.beginPath();
-        ctx.arc(0, 0, 1.0, 0, Math.PI * 2);
-        ctx.fill();
-      }
+      const grad = ctx.createRadialGradient(0, 0, 0.0, 0, 0, 1.0);
+      grad.addColorStop(0.0, `rgba(${rC}, ${gC}, ${bC}, ${effOp.toFixed(3)})`);
+      grad.addColorStop(0.25, `rgba(${rC}, ${gC}, ${bC}, ${(effOp * 0.755).toFixed(3)})`);
+      grad.addColorStop(0.50, `rgba(${rC}, ${gC}, ${bC}, ${(effOp * 0.325).toFixed(3)})`);
+      grad.addColorStop(0.75, `rgba(${rC}, ${gC}, ${bC}, ${(effOp * 0.080).toFixed(3)})`);
+      grad.addColorStop(1.0, `rgba(${rC}, ${gC}, ${bC}, 0.0)`);
+      ctx.fillStyle = grad;
       ctx.beginPath();
       ctx.arc(0, 0, 1.0, 0, Math.PI * 2);
+      ctx.fill();
       ctx.restore();
-      ctx.strokeStyle = edgeCol;
-      ctx.lineWidth = (cls === 'overhang' || zVal >= 0.22) ? 1.15 : 0.75;
-      ctx.stroke();
+
+      if (cls === 'overhang') {
+        ctx.save();
+        ctx.transform(u1x, u1y, u2x, u2y, pc[0], pc[1]);
+        ctx.beginPath();
+        ctx.arc(0, 0, 0.72, 0, Math.PI * 2);
+        ctx.restore();
+        ctx.strokeStyle = 'rgba(192, 132, 252, 0.55)';
+        ctx.lineWidth = 0.9;
+        ctx.stroke();
+      }
     }
 
     function renderPangolin3D(kf) {
@@ -2704,16 +3109,25 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       ctx.fillStyle = '#060a14';
       ctx.fillRect(0, 0, W, H);
 
-      const cx = W * 0.46 + pangolinPanX, cy = H * 0.64 + pangolinPanY, scale = 152.0 * pangolinZoom;
+      const cx = W * 0.46 + pangolinPanX, cy = H * 0.64 + pangolinPanY;
       const ca = Math.cos(orbitAz), sa = Math.sin(orbitAz);
       const ce = Math.cos(orbitEl), se = Math.sin(orbitEl);
+      const piv = [0.45, -0.70, 0.08];
+      const eRight = [ca, -sa, 0.0];
+      const eUp = [sa * se, ca * se, ce];
+      const eFwd = [sa * ce, ca * ce, -se];
+      const camDist = 2.35 / pangolinZoom;
+      const camPos = [piv[0] - camDist * eFwd[0], piv[1] - camDist * eFwd[1], piv[2] - camDist * eFwd[2]];
+      const fPx = 360.0;
+      const camParams = { camPos, eRight, eUp, eFwd, cx, cy, fx: fPx, fy: fPx };
 
       const proj3D = (x, y, z) => {
-        const rx = (x - 0.45) * ca - (y + 0.70) * sa;
-        const ry = (x - 0.45) * sa + (y + 0.70) * ca;
-        const py = ry * ce - z * se;
-        const pz = ry * se + z * ce;
-        return [cx + rx * scale, cy - pz * scale, py];
+        const dpX = x - camPos[0], dpY = y - camPos[1], dpZ = z - camPos[2];
+        const xc = dpX * eRight[0] + dpY * eRight[1] + dpZ * eRight[2];
+        const yc = dpX * eUp[0] + dpY * eUp[1] + dpZ * eUp[2];
+        const zc = dpX * eFwd[0] + dpY * eFwd[1] + dpZ * eFwd[2];
+        const zSafe = Math.max(0.08, zc);
+        return [cx + fPx * (xc / zSafe), cy - fPx * (yc / zSafe), zc];
       };
 
       // Draw 3D floor reference grid (centered around y = -0.70 m in the living room)
@@ -2729,6 +3143,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       }
 
       const blendRgbTex = document.getElementById('chk-pangolin-rgb-tex') && document.getElementById('chk-pangolin-rgb-tex').checked;
+      const gsModeEl = document.getElementById('sel-2dgs-mode');
+      const gsMode = gsModeEl ? parseInt(gsModeEl.value || '0', 10) : 0;
       let nMap1 = 0, nMap2 = 0, nMap3 = 0;
 
       if (kf.yolo26_flame && kf.yolo26_flame.ring_map) {
@@ -2742,7 +3158,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
         const rb = document.getElementById('lbl-ring-badge');
         if (rb) {
-          rb.textContent = `Zoom:${pangolinZoom.toFixed(2)}x | Map1:${nMap1} surfels | Map2:${nMap2} | Map3:${nMap3}`;
+          rb.textContent = `Zoom:${pangolinZoom.toFixed(2)}x | Map1:${nMap1} splats | Map2:${nMap2} | Map3:${nMap3}`;
         }
 
         // Active 80x80 Ring-Buffer Bounding Box on Floor (z = 0)
@@ -2762,29 +3178,34 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         }
 
         // =========================================================================
-        // 1. MAP 1 — TRUE 3D DENSE SURFELS (0 TRIANGLES) + 2x2 CAMERA RGB SWATCHES
+        // 1. MAP 1 — hbb1 RAY-SPLAT 2D GAUSSIAN SPLATTING (3-SIGMA, 0 TRIS)
         // =========================================================================
-        const sortedSurfels = surfels.map(sf => {
-          if (!sf.xyz || sf.xyz.length < 3) return { sf, pc: null, depth: 0 };
-          const pc = proj3D(sf.xyz[0], sf.xyz[1], sf.xyz[2]);
-          const depth = pc[2] - sf.xyz[2] * 0.22;
-          return { sf, pc, depth };
-        }).sort((a, b) => b.depth - a.depth);
-
         let tallestSurf = null;
-        for (const item of sortedSurfels) {
-          const { sf, pc } = item;
-          if (!pc) continue;
+        for (let i = 0; i < surfels.length; i++) {
+          const sf = surfels[i];
+          if (!sf.xyz || sf.xyz.length < 3) continue;
           const zTop = sf.z_top_m !== undefined ? Math.max(sf.xyz[2], sf.z_top_m) : sf.xyz[2];
           if (zTop >= 0.18 && (!tallestSurf || zTop > tallestSurf.zTop)) {
-            tallestSurf = { sf, pc, zTop };
+            tallestSurf = { sf, pc: proj3D(sf.xyz[0], sf.xyz[1], sf.xyz[2]), zTop };
           }
-          drawWorldSurfel3D(ctx, sf, pc, proj3D, blendRgbTex, 0.90);
+        }
+        const glCanvas = render2DGSWebGL(surfels, camParams, gsMode, blendRgbTex, W, H);
+        if (glCanvas) {
+          ctx.drawImage(glCanvas, 0, 0, W, H);
+        } else {
+          const sortedSurfels = surfels.map(sf => {
+            if (!sf.xyz || sf.xyz.length < 3) return { sf, pc: null, depth: 0 };
+            const pc = proj3D(sf.xyz[0], sf.xyz[1], sf.xyz[2]);
+            return { sf, pc, depth: pc[2] };
+          }).sort((a, b) => b.depth - a.depth);
+          for (const item of sortedSurfels) {
+            if (item.pc) drawWorldSurfel3D(ctx, item.sf, item.pc, proj3D, blendRgbTex, 0.94);
+          }
         }
         if (tallestSurf) {
           ctx.fillStyle = '#e0f2fe';
           ctx.font = 'bold 9.5px monospace';
-          ctx.fillText(`🏔️ 3D Wall Surfel z=${tallestSurf.zTop.toFixed(2)}m`, tallestSurf.pc[0] + 5, tallestSurf.pc[1] - 4);
+          ctx.fillText(`🏔️ 3D Wall 2DGS z=${tallestSurf.zTop.toFixed(2)}m`, tallestSurf.pc[0] + 5, tallestSurf.pc[1] - 4);
         }
         // Also draw explicit 3D Cyan pillars for known static obstacles at their true physical height `lm.z_top`
         for (const lm of BENCH.world_landmarks) {
@@ -2944,7 +3365,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       ctx.fillRect(8, 8, 218, 68);
       ctx.strokeRect(8, 8, 218, 68);
       const legItems = [
-        ['#38bdf8', `MAP 1 (3D Surfels): ${nMap1} disks (0 tris)`],
+        ['#38bdf8', `MAP 1 (Truncated 2DGS): ${nMap1} splats (0 tris)`],
         ['#f97316', `MAP 2 (Dynamic Human): ${nMap2} cells`],
         ['#d946ef', `MAP 3 (Bump Obstacle): ${nMap3} cells`],
         ['#22c55e', `3D GOAL & D* LITE PATH`]
@@ -3373,7 +3794,31 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         ctx.globalAlpha = 1.0;
       }
       const sx = mw / 160.0, sy = mh / 120.0;
-      if (yf.cam_surfels && yf.cam_surfels.length > 0) {
+      let glCamRendered = false;
+      if (kf.cam_xpos && kf.cam_xmat && rm.world_surfels && rm.world_surfels.length > 0) {
+        const m = kf.cam_xmat;
+        const cam1C = {
+          camPos: kf.cam_xpos,
+          eRight: [m[0], m[3], m[6]],
+          eUp: [m[1], m[4], m[7]],
+          eFwd: [-m[2], -m[5], -m[8]],
+          cx: 80.0 * sx,
+          cy: 60.0 * sy,
+          fx: (kf.fx_160 || 138.5) * sx,
+          fy: (kf.fy_160 || 138.5) * sy,
+        };
+        const gl1c = render2DGSWebGL(rm.world_surfels, cam1C, 0, true, mw, mh);
+        if (gl1c) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(mx0, topY, mw, mh);
+          ctx.clip();
+          ctx.drawImage(gl1c, mx0, topY, mw, mh);
+          ctx.restore();
+          glCamRendered = true;
+        }
+      }
+      if (!glCamRendered && yf.cam_surfels && yf.cam_surfels.length > 0) {
         ctx.save();
         ctx.beginPath();
         ctx.rect(mx0, topY, mw, mh);
@@ -3383,40 +3828,33 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           if (!uv || uv.length < 2) continue;
           const cx_s = mx0 + uv[0] * sx;
           const cy_s = topY + uv[1] * sy;
-          const rx = Math.max(1.6, (cs.rx_px || 3.0) * sx);
-          const ry = Math.max(1.1, (cs.ry_px || 2.0) * sy);
+          const rx = Math.max(1.5, (cs.rx_px || 3.0) * sx);
+          const ry = Math.max(1.0, (cs.ry_px || 2.0) * sy);
           const rot = cs.rot_rad || 0.0;
-          const sw = cs.swatch_2x2;
-          const fb = cs.rgb || [56, 189, 248];
-          const c00 = (sw && sw[0] && sw[0][0]) ? sw[0][0] : fb;
-          const c01 = (sw && sw[0] && sw[0][1]) ? sw[0][1] : fb;
-          const c10 = (sw && sw[1] && sw[1][0]) ? sw[1][0] : fb;
-          const c11 = (sw && sw[1] && sw[1][1]) ? sw[1][1] : fb;
-          const quads = [
-            [0, Math.PI * 0.5, c00],
-            [Math.PI * 0.5, Math.PI, c01],
-            [Math.PI, Math.PI * 1.5, c10],
-            [Math.PI * 1.5, Math.PI * 2.0, c11],
-          ];
+          const rgb = cs.rgb || [56, 189, 248];
+          const op = Math.max(0.30, Math.min(0.96, cs.opacity !== undefined ? cs.opacity : 0.90));
           ctx.save();
           ctx.translate(cx_s, cy_s);
           ctx.rotate(rot);
           ctx.scale(rx, ry);
-          for (const [a0, a1, rgb] of quads) {
-            ctx.fillStyle = `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, 0.88)`;
-            ctx.beginPath();
-            ctx.moveTo(0, 0);
-            ctx.arc(0, 0, 1.0, a0, a1);
-            ctx.closePath();
-            ctx.fill();
-          }
-          ctx.restore();
-          const edgeCol = cs.cls === 'overhang' ? '#c084fc' : (cs.cls === 'obstacle' ? '#f87171' : (cs.cls === 'step' ? '#fbbf24' : '#38bdf8'));
-          ctx.strokeStyle = edgeCol;
-          ctx.lineWidth = 0.85;
+          const grad = ctx.createRadialGradient(0, 0, 0.0, 0, 0, 1.0);
+          grad.addColorStop(0.0, `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${op.toFixed(3)})`);
+          grad.addColorStop(0.25, `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${(op * 0.755).toFixed(3)})`);
+          grad.addColorStop(0.50, `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${(op * 0.325).toFixed(3)})`);
+          grad.addColorStop(0.75, `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${(op * 0.080).toFixed(3)})`);
+          grad.addColorStop(1.0, `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, 0.0)`);
+          ctx.fillStyle = grad;
           ctx.beginPath();
-          ctx.ellipse(cx_s, cy_s, rx, ry, rot, 0, Math.PI * 2);
-          ctx.stroke();
+          ctx.arc(0, 0, 1.0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+          if (cs.cls === 'overhang') {
+            ctx.strokeStyle = 'rgba(192, 132, 252, 0.65)';
+            ctx.lineWidth = 0.9;
+            ctx.beginPath();
+            ctx.ellipse(cx_s, cy_s, rx, ry, rot, 0, Math.PI * 2);
+            ctx.stroke();
+          }
         }
         ctx.restore();
       }
@@ -3435,7 +3873,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       ctx.strokeRect(mx0, topY, mw, mh);
       ctx.fillStyle = '#38bdf8';
       ctx.font = 'bold 9.5px monospace';
-      ctx.fillText('1C. Step 3: 3D Surfel Splats (0 Tris)', mx0 + 2, H - 9);
+      ctx.fillText('1C. Step 3: hbb1 Ray-Splat 2DGS (3σ, 0 Tris)', mx0 + 2, H - 9);
     }
 
     function renderSemanticWindow(kf) {

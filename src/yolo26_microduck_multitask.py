@@ -2640,9 +2640,9 @@ def fuse_flame_macroblock_depth_and_semantics(
         dfd_rho_c = np.ascontiguousarray(rho_dfd_fused_12x16, dtype=np.float32) if use_dfd else rho_c
         dfd_val_c = np.ascontiguousarray(dfd_valid_mask, dtype=np.uint8) if use_dfd else sem_c
 
-        max_stat = max(1024, n_vio + 900)
+        max_stat = max(1600, n_vio + 1350)
         max_dyn = 256
-        out_stat_f32 = np.empty((max_stat, 10), dtype=np.float32)
+        out_stat_f32 = np.empty((max_stat, 14), dtype=np.float32)
         out_stat_u8 = np.empty((max_stat, 15), dtype=np.uint8)
         out_dyn_f32 = np.empty((max_dyn, 6), dtype=np.float32)
         out_dyn_obj = np.zeros(6, dtype=np.float32)
@@ -2719,7 +2719,9 @@ def fuse_flame_macroblock_depth_and_semantics(
                     r[0], r[1], r[2], r[3],
                     (int(raw_su[i, 0]), int(raw_su[i, 1]), int(raw_su[i, 2])),
                     raw_su[i, 3:15].reshape(2, 2, 3),
-                    r[4], r[5], r[6], r[7], r[8], r[9],
+                    r[4], r[5], r[6], r[7], r[8],
+                    2.0 * max(r[9], r[10]),
+                    r[9], r[10], r[11], r[12], r[13],
                 )
                 for i, r in enumerate(sf_list)
             ]
@@ -3291,11 +3293,22 @@ class DenseSurfelMap3D:
         sf_c = np.ascontiguousarray(raw_sf, dtype=np.float32)
         if sf_c.ndim != 2 or sf_c.shape[1] < 9:
             return
-        if sf_c.shape[1] == 9:
-            rad_col = np.full((n_pts, 1), 0.025, dtype=np.float32)
-            sf_c = np.ascontiguousarray(np.hstack([sf_c, rad_col]), dtype=np.float32)
-        elif sf_c.shape[1] > 10:
-            sf_c = np.ascontiguousarray(sf_c[:, :10], dtype=np.float32)
+        if sf_c.shape[1] < 14:
+            sf_pad = np.zeros((n_pts, 14), dtype=np.float32)
+            nc = sf_c.shape[1]
+            sf_pad[:, :9] = sf_c[:, :9]
+            if nc == 9:
+                sf_pad[:, 9] = 0.013
+                sf_pad[:, 10] = 0.013
+            elif nc == 10:
+                s_iso = np.clip(0.5 * sf_c[:, 9], 0.005, 0.090)
+                sf_pad[:, 9] = s_iso
+                sf_pad[:, 10] = s_iso
+            else:
+                sf_pad[:, 9:nc] = sf_c[:, 9:nc]
+            sf_c = sf_pad
+        elif sf_c.shape[1] > 14:
+            sf_c = np.ascontiguousarray(sf_c[:, :14], dtype=np.float32)
 
         if raw_su is not None and len(raw_su) >= n_pts:
             su_c = np.ascontiguousarray(raw_su, dtype=np.uint8)
@@ -3348,7 +3361,7 @@ class DenseSurfelMap3D:
         n_pts = len(pts_3d)
         if n_pts == 0 or self._c_surfel_handle is None:
             return
-        sf = np.empty((n_pts, 10), dtype=np.float32)
+        sf = np.zeros((n_pts, 14), dtype=np.float32)
         su = np.empty((n_pts, 15), dtype=np.uint8)
         any_tex = False
         for i, item in enumerate(pts_3d):
@@ -3361,8 +3374,15 @@ class DenseSurfelMap3D:
                 nx, ny, nz = 0.0, 0.0, (1.0 if zw < 0.055 else 0.25)
             zb = float(item[9]) if len(item) >= 11 else 0.0
             zt = float(item[10]) if len(item) >= 11 else max(0.0, zw)
-            rad = float(item[11]) if len(item) >= 12 else 0.028
-            sf[i] = (xw, yw, zw, s2, nx, ny, nz, zb, zt, rad)
+            if len(item) >= 17:
+                su_val, sv_val = float(item[12]), float(item[13])
+                tux, tuy, tuz = float(item[14]), float(item[15]), float(item[16])
+            else:
+                rad = float(item[11]) if len(item) >= 12 else 0.028
+                su_val = float(np.clip(0.5 * rad, 0.005, 0.090))
+                sv_val = su_val
+                tux, tuy, tuz = 0.0, 0.0, 0.0
+            sf[i] = (xw, yw, zw, s2, nx, ny, nz, zb, zt, su_val, sv_val, tux, tuy, tuz)
             rgb_3 = item[4] if len(item) >= 5 else None
             sw_2x2 = item[5] if len(item) >= 6 else None
             if rgb_3 is not None or sw_2x2 is not None:
@@ -4282,6 +4302,8 @@ class DenseSurfelMap3D:
 
         return dict(self.imprint_state)
 
+    _HEX_LUT: Tuple[str, ...] = tuple(f"{v:02x}" for v in range(256))
+
     def build_world_surfels_and_plan(
         self,
         duck_xy: Tuple[float, float],
@@ -4291,11 +4313,12 @@ class DenseSurfelMap3D:
         fx_160: float,
         fy_160: float,
         rgb_160: Optional[np.ndarray] = None,
+        export_render_dicts: bool = True,
     ) -> Dict[str, object]:
         """
-        1. Export true 3D isotropic planar surfels (`world_surfels`, zero triangles) from the
-           local SurfelMap pool, project active surfels via EWA covariance into camera image ellipses (`cam_surfels`).
-        2. Transiently splat active surfels onto the local 80x80 Configuration-Space grid (`robot_width_m = 0.16 m`)
+        1. Export true 3D Truncated 2D Gaussian Splats (`world_surfels`, 2*sigma cutoff, zero triangles)
+           with anisotropic scales `(sigma_u, sigma_v)` and principal tangent `tangent_u`, plus EWA camera ellipses (`cam_surfels`).
+        2. Transiently splat active 2DGS splats onto the local 80x80 Configuration-Space grid (`robot_width_m = 0.16 m`)
            with 3D Head-Clearance Blocking (`h_clear < 0.175 m`) and Auto-Crouch (`0.175..0.270 m`).
         3. Run Koenig & Likhachev's **Incremental `D* Lite`** backward search from `goal_xy` to `duck_xy` across
            C-Space + Map 2 dynamic velocity risk cone, returning `planned_path_xyz` and `planned_path_uv`.
@@ -4331,21 +4354,35 @@ class DenseSurfelMap3D:
         n_px = int(round(float(out_met4[2])))
         n_pu = int(round(float(out_met4[3])))
 
-        wf_arr = np.empty((max(1, n_ws), 11), dtype=np.float32)
-        wu_arr = np.empty((max(1, n_ws), 18), dtype=np.uint8)
-        wkf_arr = np.empty(max(1, n_ws), dtype=np.int32)
-        cf_arr = np.empty((max(1, n_cs), 5), dtype=np.float32)
-        cw_arr = np.empty(max(1, n_cs), dtype=np.int32)
         pxyz_arr = np.empty((max(1, n_px), 3), dtype=np.float32)
         puv_arr = np.empty((max(1, n_pu), 2), dtype=np.float32)
         scls5 = np.zeros(5, dtype=np.int32)
+        if export_render_dicts:
+            wf_arr = np.empty((max(1, n_ws), 15), dtype=np.float32)
+            wu_arr = np.empty((max(1, n_ws), 19), dtype=np.uint8)
+            wkf_arr = np.empty(max(1, n_ws), dtype=np.int32)
+            cf_arr = np.empty((max(1, n_cs), 5), dtype=np.float32)
+            cw_arr = np.empty(max(1, n_cs), dtype=np.int32)
+            wf_ptr = fl.as_f32_ptr(wf_arr)
+            wu_ptr = fl.as_u8_ptr(wu_arr)
+            wkf_ptr = fl.as_i32_ptr(wkf_arr)
+            cf_ptr = fl.as_f32_ptr(cf_arr)
+            cw_ptr = fl.as_i32_ptr(cw_arr)
+        else:
+            wf_arr = wu_arr = wkf_arr = cf_arr = cw_arr = None
+            wf_ptr = ctypes.POINTER(ctypes.c_float)()
+            wu_ptr = ctypes.POINTER(ctypes.c_uint8)()
+            wkf_ptr = ctypes.POINTER(ctypes.c_int32)()
+            cf_ptr = ctypes.POINTER(ctypes.c_float)()
+            cw_ptr = ctypes.POINTER(ctypes.c_int32)()
+
         fl.FAST_LIB.md_surfel_get_plan_buffers(
             self._c_surfel_handle,
-            fl.as_f32_ptr(wf_arr),
-            fl.as_u8_ptr(wu_arr),
-            fl.as_i32_ptr(wkf_arr),
-            fl.as_f32_ptr(cf_arr),
-            fl.as_i32_ptr(cw_arr),
+            wf_ptr,
+            wu_ptr,
+            wkf_ptr,
+            cf_ptr,
+            cw_ptr,
             fl.as_f32_ptr(pxyz_arr),
             fl.as_f32_ptr(puv_arr),
             fl.as_cint_ptr(scls5),
@@ -4360,31 +4397,38 @@ class DenseSurfelMap3D:
             "overhang": int(scls5[4]),
         }
 
-        if n_ws > 0:
+        if export_render_dicts and n_ws > 0:
             wf = wf_arr[:n_ws]
             wu = wu_arr[:n_ws]
             xyz_l = np.round(wf[:, :3], 3).tolist()
             norm_l = np.round(wf[:, 3:6], 3).tolist()
-            rad_l = np.round(wf[:, 6], 4).tolist()
-            zb_l = np.round(wf[:, 7], 3).tolist()
-            zt_l = np.round(wf[:, 8], 3).tolist()
-            hc_l = np.round(wf[:, 9], 3).tolist()
-            dr_l = np.round(wf[:, 10], 2).tolist()
+            sig_uv_l = np.round(wf[:, 6:8], 4).tolist()
+            tu_l = np.round(wf[:, 8:11], 3).tolist()
+            zb_l = np.round(wf[:, 11], 3).tolist()
+            zt_l = np.round(wf[:, 12], 3).tolist()
+            hc_l = np.round(wf[:, 13], 3).tolist()
+            dr_l = np.round(wf[:, 14], 2).tolist()
             cls_ids = wu[:, 0].tolist()
             hc_flags = wu[:, 1].tolist()
             up_l = wu[:, 2].tolist()
-            rgb_l = wu[:, 3:6].tolist()
-            sw_l = wu[:, 6:18].reshape(-1, 2, 2, 3).tolist()
+            op_l = np.round(wu[:, 3].astype(np.float32) * (1.0 / 255.0), 3).tolist()
+            rgb_l = wu[:, 4:7].tolist()
+            sw_l = wu[:, 7:19].reshape(-1, 2, 2, 3).tolist()
             kf_l = wkf_arr[:n_ws].tolist()
+            hex_lut = self._HEX_LUT
 
             world_surfels = []
             for i in range(n_ws):
                 rgb_i = rgb_l[i]
                 cid = int(cls_ids[i])
+                suv = sig_uv_l[i]
                 d_sf = {
                     "xyz": xyz_l[i],
                     "normal": norm_l[i],
-                    "radius": float(rad_l[i]),
+                    "sigma_uv": suv,
+                    "tangent_u": tu_l[i],
+                    "opacity": float(op_l[i]),
+                    "radius": round(2.0 * max(suv[0], suv[1]), 4),
                     "cls": cls_names[cid if cid < 5 else 3],
                     "z_bot_m": float(zb_l[i]),
                     "z_top_m": float(zt_l[i]),
@@ -4392,7 +4436,7 @@ class DenseSurfelMap3D:
                     "update_times": int(up_l[i]),
                     "kf_id": int(kf_l[i]),
                     "rgb": rgb_i,
-                    "hex": f"#{rgb_i[0]:02x}{rgb_i[1]:02x}{rgb_i[2]:02x}",
+                    "hex": f"#{hex_lut[rgb_i[0]]}{hex_lut[rgb_i[1]]}{hex_lut[rgb_i[2]]}",
                     "swatch_2x2": sw_l[i],
                 }
                 if hc_flags[i]:
@@ -4401,7 +4445,7 @@ class DenseSurfelMap3D:
         else:
             world_surfels = []
 
-        if n_cs > 0 and n_ws > 0:
+        if export_render_dicts and n_cs > 0 and n_ws > 0:
             cf = cf_arr[:n_cs]
             cuv_l = np.round(cf[:, :2], 1).tolist()
             crx_l = np.round(cf[:, 2], 1).tolist()
@@ -4417,8 +4461,10 @@ class DenseSurfelMap3D:
                         "rx_px": float(crx_l[idx_c]),
                         "ry_px": float(cry_l[idx_c]),
                         "rot_rad": float(crot_l[idx_c]),
+                        "opacity": ws["opacity"],
                         "xyz": ws["xyz"],
                         "normal": ws["normal"],
+                        "sigma_uv": ws["sigma_uv"],
                         "radius": ws["radius"],
                         "cls": ws["cls"],
                         "rgb": ws["rgb"],
@@ -4431,22 +4477,22 @@ class DenseSurfelMap3D:
         planned_xyz = np.round(pxyz_arr[:n_px], 3).tolist() if n_px > 0 else []
         planned_uv = np.round(puv_arr[:n_pu], 1).tolist() if n_pu > 0 else []
 
-        self.n_local_surfels = len(world_surfels)
+        self.n_local_surfels = n_ws
         self.n_inactive_surfels = int(out_cnt12[5])
         self.total_pruned_outliers = int(out_cnt12[6])
         self.dstar_incremental_replan_count = int(out_cnt12[10])
 
         return {
-            "planner": "D* Lite (3D Dense Surfels, 0 Tris, w=0.16m)",
-            "planner_algo": "D* Lite (3D Dense Surfels, 0 Tris, w=0.16m)",
-            "surfel_3d_mode": "DENSE_3D_SURFELS_ZERO_TRIANGLES",
+            "planner": "D* Lite (Truncated 2DGS, 0 Tris, w=0.16m)",
+            "planner_algo": "D* Lite (Truncated 2DGS, 0 Tris, w=0.16m)",
+            "surfel_3d_mode": "TRUNCATED_2D_GAUSSIAN_SPLATS_ZERO_TRIANGLES",
             "robot_width_m": round(self.robot_width_m, 2),
             "n_cspace_inflated": int(out_cnt12[0]),
             "n_overhang_blocked_cells": int(out_cnt12[1]),
             "n_crouch_cells": int(out_cnt12[2]),
             "crouch_required_on_path": bool(out_cnt12[3]),
             "crouch_imminent": bool(out_cnt12[4]),
-            "n_local_surfels": len(world_surfels),
+            "n_local_surfels": n_ws,
             "n_inactive_surfels": self.n_inactive_surfels,
             "n_pruned_outliers": self.total_pruned_outliers,
             "dstar_expansions": int(out_cnt12[7]),
@@ -4556,8 +4602,8 @@ class DenseSurfelMap3D:
         n_pruned_out = int(mesh_plan_out.get("n_pruned_outliers", self.total_pruned_outliers)) if mesh_plan_out else int(self.total_pruned_outliers)
 
         res_dict: Dict[str, object] = {
-            "planner": "D* Lite (3D Dense Surfels, 0 Tris, w=0.16m)",
-            "surfel_3d_mode": "DENSE_3D_SURFELS_ZERO_TRIANGLES",
+            "planner": "D* Lite (Truncated 2DGS, 0 Tris, w=0.16m)",
+            "surfel_3d_mode": "TRUNCATED_2D_GAUSSIAN_SPLATS_ZERO_TRIANGLES",
             "robot_width_m": round(self.robot_width_m, 2),
             "window_bounds_xy": list(self.window_bounds_xy),
             "active_cells": len(cells_out),
@@ -4584,7 +4630,7 @@ class DenseSurfelMap3D:
             res_dict["planned_path_uv"] = mesh_plan_out["planned_path_uv"]
             res_dict["path_cost"] = mesh_plan_out["path_cost"]
             res_dict["plan_ms"] = mesh_plan_out["plan_ms"]
-            res_dict["planner_algo"] = mesh_plan_out.get("planner_algo", "D* Lite (3D Dense Surfels, 0 Tris, w=0.16m)")
+            res_dict["planner_algo"] = mesh_plan_out.get("planner_algo", "D* Lite (Truncated 2DGS, 0 Tris, w=0.16m)")
             res_dict["n_cspace_inflated"] = mesh_plan_out.get("n_cspace_inflated", 0)
             res_dict["n_overhang_blocked_cells"] = mesh_plan_out.get("n_overhang_blocked_cells", 0)
             res_dict["n_crouch_cells"] = mesh_plan_out.get("n_crouch_cells", 0)
@@ -4644,7 +4690,7 @@ def render_depth_window_rgb(
     draw.rectangle([0, 0, W, 34], fill=(17, 28, 51))
     draw.text(
         (12, 10),
-        f"WINDOW 1: YOLO26n-Depth ({dfd_badge}) + MAP 1: 3D Dense Surfels ({n_surfels} disks, 0 tris | D* Lite {plan_ms:.1f}ms | {tag_status})",
+        f"WINDOW 1: YOLO26n-Depth ({dfd_badge}) + MAP 1: Truncated 2DGS ({n_surfels} splats, 0 tris | D* Lite {plan_ms:.1f}ms | {tag_status})",
         fill=(251, 191, 36) if (ankle_tag.get("anxious_mode") or dfd_active) else (56, 189, 248),
     )
 
@@ -4727,7 +4773,7 @@ def render_depth_window_rgb(
             if my0 <= gy <= my0 + mh:
                 draw.line([mx0, gy, mx0 + mw, gy], fill=(18, 30, 48), width=1)
 
-        # Render true 3D Dense Surfels (Zero Triangles) with blended RGB texture + surface normal tick
+        # Render Truncated 2D Gaussian Splats (2-sigma cutoff, Zero Triangles) with soft core + normal tick
         cls_fill = {
             "flat": (16, 92, 68),
             "ramp": (30, 105, 165),
@@ -4745,18 +4791,31 @@ def render_depth_window_rgb(
         for sf in rm_stats.get("world_surfels", []):
             xyz = sf["xyz"]
             px_s, py_s = _w2p(float(xyz[0]), float(xyz[1]))
-            r_px = max(2, int(round(float(sf.get("radius", 0.025)) * 0.5 * (scale_x + scale_y))))
+            suv = sf.get("sigma_uv")
+            rad_2s = (2.0 * max(float(suv[0]), float(suv[1]))) if (isinstance(suv, (list, tuple)) and len(suv) >= 2) else float(sf.get("radius", 0.025))
+            r_px = max(2, int(round(rad_2s * 0.5 * (scale_x + scale_y))))
             if (mx0 + r_px) <= px_s <= (mx0 + mw - r_px) and (my0 + r_px) <= py_s <= (my0 + mh - r_px):
                 c_name = str(sf.get("cls", "flat"))
                 base_col = cls_fill.get(c_name, (16, 92, 68))
                 tex_col = sf.get("rgb", list(base_col))
-                fill_blended = (
-                    int(0.45 * base_col[0] + 0.55 * int(tex_col[0])),
-                    int(0.45 * base_col[1] + 0.55 * int(tex_col[1])),
-                    int(0.45 * base_col[2] + 0.55 * int(tex_col[2])),
+                soft_col = (
+                    int(0.55 * base_col[0] + 0.45 * int(tex_col[0])),
+                    int(0.55 * base_col[1] + 0.45 * int(tex_col[1])),
+                    int(0.55 * base_col[2] + 0.45 * int(tex_col[2])),
+                )
+                core_col = (
+                    int(0.30 * base_col[0] + 0.70 * int(tex_col[0])),
+                    int(0.30 * base_col[1] + 0.70 * int(tex_col[1])),
+                    int(0.30 * base_col[2] + 0.70 * int(tex_col[2])),
                 )
                 edge_col = cls_edge.get(c_name, (52, 211, 153))
-                draw.ellipse([px_s - r_px, py_s - r_px, px_s + r_px, py_s + r_px], fill=fill_blended, outline=edge_col)
+                draw.ellipse(
+                    [px_s - r_px, py_s - r_px, px_s + r_px, py_s + r_px],
+                    fill=soft_col,
+                    outline=(edge_col if c_name == "overhang" else None),
+                )
+                r_core = max(1, r_px // 2)
+                draw.ellipse([px_s - r_core, py_s - r_core, px_s + r_core, py_s + r_core], fill=core_col)
                 nrm = sf.get("normal", [0.0, 0.0, 1.0])
                 if abs(float(nrm[0])) > 0.15 or abs(float(nrm[1])) > 0.15:
                     nx_t = int(round(px_s + float(nrm[0]) * (r_px + 3)))
@@ -4789,7 +4848,7 @@ def render_depth_window_rgb(
 
     draw.text(
         (mx0 + 2, 278),
-        "3. MAP 1: 3D Dense Surfels (0 Tris) + D* Lite",
+        "3. MAP 1: Truncated 2DGS (2-sigma, 0 Tris) + D* Lite",
         fill=(56, 189, 248),
     )
     return np.asarray(canvas, dtype=np.uint8)
@@ -5474,9 +5533,9 @@ def _run_self_test() -> None:
     dfd_occ = step_out["dfd_state"]
     assert dfd_occ["active"] is True, f"Expected 2-Step DfD active on occlusion doubt, got {dfd_occ}"
     assert "world_mesh_tris" not in rm and "triangles" not in step_out, "Zero-triangle mode must not emit triangle meshes!"
-    assert len(rm["world_surfels"]) > 0 and "normal" in rm["world_surfels"][0] and "radius" in rm["world_surfels"][0], (
-        "Expected 3D surfel attributes on world_surfels!"
-    )
+    assert len(rm["world_surfels"]) > 0 and all(
+        k in rm["world_surfels"][0] for k in ("normal", "sigma_uv", "tangent_u", "opacity", "radius")
+    ), "Expected truncated 2DGS attributes on world_surfels!"
     assert "rgb" in rm["world_surfels"][0] and "swatch_2x2" in rm["world_surfels"][0], (
         "Expected Step 3 2x2 RGB texture patches on world_surfels!"
     )
@@ -5698,14 +5757,14 @@ def _run_self_test() -> None:
             f"Desktop NumPy={dcpu.get('total_3nets_ms', 0):.1f} ms"
         )
     print(
-        f"  * 3D Dense Surfel Map   : {rm.get('surfel_3d_mode')} | {len(rm['world_surfels'])} 3D surfels (0 tris, "
+        f"  * Truncated 2DGS Map    : {rm.get('surfel_3d_mode')} | {len(rm['world_surfels'])} 2DGS splats (0 tris, "
         f"overhang={rm['surfel_counts'].get('overhang', 0)}, inactive={rm.get('n_inactive_surfels', 0)}, "
         f"pruned={rm.get('n_pruned_outliers', 0)}, head_blocked={rm.get('n_overhang_blocked_cells', 0)}, "
         f"deformed={n_deformed})"
     )
     print(f"  * Step 1 (Map 3 Bump)   : Step-Filter={col_step_reject['status']} | Hit={col_hit['status']} ({n_map3_during} cells) -> {col_adj['status']} ({col_adj['last_assigned_map']})")
     print(f"  * Step 2 (2-Step DfD)   : active={dfd_occ['active']} ({dfd_occ['doubt_reason']}) | Focus={dfd_occ['d_focus_pair_m']}m | CoC=({dfd_occ['mean_coc_near_px']},{dfd_occ['mean_coc_far_px']})px")
-    print(f"  * Step 3 (Surfel Color) : {len(rm['world_surfels'])} RGB 3D surfels (sample hex={rm['world_surfels'][0]['hex']}, normal={rm['world_surfels'][0]['normal']}, 2x2 swatch)")
+    print(f"  * Step 3 (2DGS Color)   : {len(rm['world_surfels'])} RGB 2DGS splats (sample hex={rm['world_surfels'][0]['hex']}, sigma_uv={rm['world_surfels'][0]['sigma_uv']}, op={rm['world_surfels'][0]['opacity']})")
     print(f"  * Step 4 ('look up')    : No-Pose={step_no_pose['imprint_state']['mode']} | Hugging-Pose={step_hug['imprint_state']['mode']} (goal={step_hug['imprint_state']['active_goal_xyz']})")
     print(f"  * Step 6 ('cut it out') : Mother-Bound={step_out_vis['imprint_state']['mother_associated']} -> Reset={step_reset['imprint_state']['mode']}")
     print(f"  * {rm['planner_algo']} : {len(rm['planned_path_xyz'])} 3D waypoints (cost={rm['path_cost']}, plan_ms={rm['plan_ms']:.2f} ms, expands={rm['dstar_expansions']})")
