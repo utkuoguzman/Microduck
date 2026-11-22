@@ -2376,9 +2376,28 @@ def run_interactive_sim(
     port: int = 9527,
     hil_port: int = 9528,
     esp32_serial: Optional[str] = None,
-    auto_slam_patrol: bool = True,
+    auto_slam_patrol: bool = False,
+    use_rerun: bool = False,
+    no_browser: bool = False,
+    save_rrd: Optional[str] = None,
+    test_live: bool = False,
 ) -> None:
-    """Launch interactive MuJoCo 3D Viewer + Web UI (port 9527) + UDP/USB HIL Server."""
+    """Launch interactive MuJoCo 3D Viewer + Rerun / optional Web UI (port 9527) + UDP/USB HIL Server."""
+    if use_rerun and save_rrd is None:
+        tools_dir = ROOT_DIR / "tools"
+        if str(tools_dir) not in sys.path:
+            sys.path.insert(0, str(tools_dir))
+        if auto_slam_patrol and "--patrol" not in sys.argv:
+            sys.argv.append("--patrol")
+        if test_live and "--test-live" not in sys.argv:
+            sys.argv.append("--test-live")
+        if no_browser and "--browser" in sys.argv:
+            sys.argv = [a for a in sys.argv if a != "--browser"]
+        import run_dmvio_vs_gp_experiment as _full_exp
+
+        _full_exp.main()
+        return
+
     import mujoco.viewer
 
     DualBackendPolicy.USE_NUMPY_BACKEND = use_numpy
@@ -2403,6 +2422,10 @@ def run_interactive_sim(
 
     bridge = MuJoCoXgoDuckBridge(hil_udp_port=hil_port, esp32_serial_port=esp32_serial)
     bridge.slam_patrol_active = auto_slam_patrol
+    bridge.model.vis.headlight.active = 0
+    bridge.model.light_diffuse[:] *= 0.32
+    bridge.model.light_specular[:] *= 0.30
+    bridge.model.mat_emission[:] *= 0.20
     ctrl = Controller(bridge)
     bridge.provide("duck_state", ctrl.receive)
     bridge.provide("duck_diagnostics", ctrl.receive_diagnostics)
@@ -2417,8 +2440,39 @@ def run_interactive_sim(
     ctrl._whistle_stt = whistle_stt
     ctrl._needle_zoo_brain = needle_brain
 
-    # Start Web UI server with the 30-Policy RL Zoo + Whistle S2T + Needle 3 drawer
-    start_web_ui_server(ctrl, port=port, bridge=bridge, needle_brain=needle_brain, whistle_stt=whistle_stt)
+    if not no_browser:
+        # Start Web UI server with the 30-Policy RL Zoo + Whistle S2T + Needle 3 drawer
+        start_web_ui_server(ctrl, port=port, bridge=bridge, needle_brain=needle_brain, whistle_stt=whistle_stt)
+
+    rerun_rec = None
+    rerun_renderer = None
+    rerun_traj: List[List[float]] = []
+    if use_rerun or save_rrd:
+        import rerun as rr
+        import rerun.blueprint as rrb
+
+        bp_sim = rrb.Blueprint(
+            rrb.Horizontal(
+                rrb.Spatial3DView(name="XGO-Duck MuJoCo & Goal", origin="world"),
+                rrb.Vertical(
+                    rrb.Spatial2DView(name="Head Camera", origin="camera"),
+                    rrb.TimeSeriesView(name="Body Velocity Commands", origin="metrics/vel"),
+                ),
+                column_shares=[0.6, 0.4],
+            )
+        )
+        rerun_rec = rr.RecordingStream("xgoduck_hil_sim")
+        rr.log("world", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True, recording=rerun_rec)
+        if save_rrd:
+            out_rrd = Path(save_rrd)
+            out_rrd.parent.mkdir(parents=True, exist_ok=True)
+            rr.save(str(out_rrd), default_blueprint=bp_sim, recording=rerun_rec)
+        if use_rerun:
+            rr.spawn(connect=True, hide_welcome_screen=True, default_blueprint=bp_sim, recording=rerun_rec)
+        try:
+            rerun_renderer = mujoco.Renderer(bridge.model, height=120, width=160)
+        except Exception:
+            rerun_renderer = None
 
     print("=" * 95)
     print("XGO-Duck (Feetech 1910) Interactive MuJoCo Simulator + Cactus Whistle S2T + Needle 3 (30 RL Skills)")
@@ -2427,7 +2481,10 @@ def run_interactive_sim(
     print(f"  Whistle S2T    : {'Loaded (' + whistle_stt.model_path.name + ', ' + whistle_stt.backend + ')' if whistle_stt.available and whistle_stt.model_path else 'Unavailable'}")
     print(f"  Needle 3 Brain : {'Loaded (duck_4l.cact + 5-Tool RL Zoo Router)' if needle_brain.needle_available else 'Polite Rules'}")
     print(f"  GTSAM 4.3 SLAM : Active ({bridge.slam.backend_name} | Auto-Patrol={'ON' if auto_slam_patrol else 'OFF'})")
-    print(f"  Web Control UI : http://127.0.0.1:{port}  (Click '🦆 Needle 3 + Whistle S2T + 30 RL Policies'!)")
+    if no_browser:
+        print("  Visualizer UI  : Rerun Desktop (no browser)")
+    else:
+        print(f"  Web Control UI : http://127.0.0.1:{port}  (Click '🦆 Needle 3 + Whistle S2T + 30 RL Policies'!)")
     print(f"  UDP HIL Server : 0.0.0.0:{hil_port} (Connect Pi Zero W 1.1 with pi_zero_client.py)")
     print("  Terminal Commands:")
     print("    - Type 'patrol' to toggle GTSAM 4.3 Auto-Patrol & Neck-Sweeping SLAM")
@@ -2548,6 +2605,8 @@ def run_interactive_sim(
         viewer.cam.distance = 0.65
         viewer.cam.elevation = -18.0
         viewer.cam.azimuth = 145.0
+        viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_RANGEFINDER] = 0
+        viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_CAMERA] = 0
 
         # Warm up 100 Hz MCU state stream after OpenGL window opens so feedback is fresh
         for _ in range(25):
@@ -2613,6 +2672,35 @@ def run_interactive_sim(
                         mouth=0.0,
                     )
             bridge.step_100hz()
+            if rerun_rec is not None and (tick % 10 == 0):
+                from rerun_visualizer import log_xgoduck_sim_step
+
+                rgb_head = None
+                if rerun_renderer is not None:
+                    try:
+                        rerun_renderer.update_scene(bridge.data, camera="head_camera")
+                        rgb_head = rerun_renderer.render()
+                    except Exception:
+                        rgb_head = None
+                p_xyz = [float(bridge.data.qpos[0]), float(bridge.data.qpos[1]), float(bridge.data.qpos[2])]
+                q_wxyz = [float(bridge.data.qpos[3]), float(bridge.data.qpos[4]), float(bridge.data.qpos[5]), float(bridge.data.qpos[6])]
+                rerun_traj.append(p_xyz)
+                with ctrl.lock:
+                    cmd_vel = list(ctrl.twist[:3])
+                g_xy = getattr(bridge, "slam_waypoint_xy", (0.85, 0.0))
+                log_xgoduck_sim_step(
+                    rerun_rec,
+                    step_idx=tick,
+                    t_s=float(bridge.data.time),
+                    duck_pos=p_xyz,
+                    duck_quat_wxyz=q_wxyz,
+                    vx=float(cmd_vel[0]),
+                    vy=float(cmd_vel[1]),
+                    wz=float(cmd_vel[2]),
+                    goal_xy=g_xy,
+                    rgb_img=rgb_head,
+                    traj_points=rerun_traj,
+                )
             if tick % 2 == 0:
                 viewer.sync()
             tick += 1
@@ -2629,10 +2717,15 @@ def main() -> None:
     parser.add_argument("--zoo-test", action="store_true", help="Run automated Needle 3 + 30-Skill RL Zoo verification")
     parser.add_argument("--whistle-test", action="store_true", help="Run automated Spoken Audio -> Whistle S2T -> Needle 3 -> MuJoCo RL verification")
     parser.add_argument("--slam-test", action="store_true", help="Launch interactive Web UI + 3D Viewer with GTSAM 4.3 Watch-Keeping Auto-Patrol")
+    parser.add_argument("--patrol", action="store_true", help="Enable automatic watch-keeping SLAM patrol on startup")
     parser.add_argument("--no-patrol", action="store_true", help="Start interactive simulator without automatic watch-keeping SLAM patrol")
     parser.add_argument("--list-zoo", action="store_true", help="List all 30 RL policies in the Zoo and exit")
     parser.add_argument("--hil-test", action="store_true", help="Run automated Pi Zero W UDP HIL loop verification")
     parser.add_argument("--onnx", action="store_true", help="Use onnxruntime instead of Pure-NumPy .npz backend")
+    parser.add_argument("--rerun", action="store_true", help="Stream full Microduck inferences & 2DGS map to Rerun Desktop")
+    parser.add_argument("--no-browser", action="store_true", help="Disable Web UI HTTP server when running natively with Rerun/MuJoCo")
+    parser.add_argument("--save-rrd", type=str, default=None, help="Optional .rrd path to record interactive sim data")
+    parser.add_argument("--test-live", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--web-port", type=int, default=9527, help="HTTP port for XGO-Duck Web UI")
     parser.add_argument("--hil-port", type=int, default=9528, help="UDP port for Raspberry Pi Zero W (1.1) HIL")
     parser.add_argument("--esp32-serial", type=str, default=None, help="ESP32 USB COM port (e.g. COM3) for 3-Node PC<->ESP32<->Pi Zero W HIL")
@@ -2656,7 +2749,11 @@ def main() -> None:
             port=args.web_port,
             hil_port=args.hil_port,
             esp32_serial=args.esp32_serial,
-            auto_slam_patrol=not args.no_patrol,
+            auto_slam_patrol=bool(args.patrol or args.slam_test) and not args.no_patrol,
+            use_rerun=bool(args.rerun),
+            no_browser=bool(args.no_browser),
+            save_rrd=args.save_rrd,
+            test_live=bool(args.test_live),
         )
 
 

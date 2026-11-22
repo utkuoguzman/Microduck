@@ -59,6 +59,7 @@ import fast_loop_ctypes as fl
 from xgoduck_sim_and_hil import DualBackendPolicy, MuJoCoXgoDuckBridge
 from gtsam_slam import MicroduckGtsamSLAM, Pose2, microduck_foot_fk_3d, wrap_angle
 from policy_zoo import POLICY_ZOO
+from rerun_visualizer import MicroduckRerunVisualizer, NativeMicroduckControlDeck, export_benchmark_to_rrd
 from yolo26_microduck_multitask import (
     SeparatePerceptionDesktopWindows,
     ToroidalElevationRingMap25D,
@@ -1106,10 +1107,10 @@ def _launch_mujoco4_viewer(model: mujoco.MjModel, data: mujoco.MjData, key_callb
                     self_nv.camera.elevation = float(shared_cam.elevation)
                     self_nv.camera.distance = float(shared_cam.distance)
                     self_nv.camera.lookat[:] = shared_cam.lookat[:]
-                self_nv.model.vis.headlight.active = 1
-                hl_active = True
-                hl_color = (0.85, 0.85, 0.88)
-                hl_int = 40000.0
+                self_nv.model.vis.headlight.active = 0
+                hl_active = False
+                hl_color = (0.0, 0.0, 0.0)
+                hl_int = 0.0
 
                 cam_id = mujoco.mj_name2id(self_nv.model, mujoco.mjtObj.mjOBJ_CAMERA, "head_camera")
                 if (
@@ -1296,7 +1297,13 @@ def _launch_mujoco4_viewer(model: mujoco.MjModel, data: mujoco.MjData, key_callb
             print(f"  [WARN] MuJoCo 4.0.0 Studio viewer fallback to classic viewer: {exc}")
 
     from mujoco import viewer as _mj_classic_viewer
-    return _mj_classic_viewer.launch_passive(model, data, key_callback=key_callback)
+    v_classic = _mj_classic_viewer.launch_passive(model, data, key_callback=key_callback)
+    try:
+        v_classic.opt.flags[mujoco.mjtVisFlag.mjVIS_RANGEFINDER] = 0
+        v_classic.opt.flags[mujoco.mjtVisFlag.mjVIS_CAMERA] = 0
+    except Exception:
+        pass
+    return v_classic
 
 
 def run_experiment() -> dict:
@@ -4888,6 +4895,9 @@ def _open_in_vscode_integrated_browser(out_html_path: Path, url: str) -> None:
 
 def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: int = 9530) -> None:
     """Start live HTTP server on 127.0.0.1:9530, open in VS Code Integrated Browser, and stream live MuJoCo 3D + head_camera frames!"""
+    httpd = None
+    rerun_vis = None
+    native_deck = None
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import threading
     import urllib.parse
@@ -4896,7 +4906,9 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
     live_lock = threading.Lock()
     mj_key_until = {"t": 0.0, "vx": 0.0, "vy": 0.0, "wz": 0.0}
     teleop_state = {
-        "patrol": False,
+        "paused": False,
+        "view_mode": "both",
+        "patrol": ("--patrol" in sys.argv),
         "wp_active": False,
         "wp_x": 0.85,
         "wp_y": -0.70,
@@ -4904,7 +4916,7 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
         "ankle_auto_walk": False,
         "ankle_x": 0.65,
         "ankle_y": -0.75,
-        "auto_head": True,
+        "auto_head": ("--patrol" in sys.argv),
         "vx": 0.0,
         "vy": 0.0,
         "wz": 0.0,
@@ -5074,6 +5086,10 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
 
     bridge = MuJoCoXgoDuckBridge(hil_udp_port=9549)
     bridge.slam_patrol_active = False
+    bridge.model.vis.headlight.active = 0
+    bridge.model.light_diffuse[:] *= 0.48
+    bridge.model.light_specular[:] *= 0.40
+    bridge.model.mat_emission[:] *= 0.25
     ctrl = Controller(bridge)
     bridge.provide("duck_state", ctrl.receive)
     for w_i in range(20):
@@ -5082,6 +5098,103 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
         if w_i % 2 == 1:
             ctrl.step()
     ctrl.set_mode("policy")
+
+    def dispatch_action(action_id: str, payload: dict | None = None) -> None:
+        if action_id == "key_press" and payload and "keycode" in payload:
+            on_mj_key(int(payload["keycode"]))
+        else:
+            drive_key_map = {
+                "drive_fwd": 87,
+                "drive_back": 83,
+                "drive_left": 81,
+                "drive_right": 69,
+                "turn_left": 65,
+                "turn_right": 68,
+                "head_left": 74,
+                "head_right": 76,
+                "drive_stop": 32,
+            }
+            if action_id in drive_key_map:
+                on_mj_key(drive_key_map[action_id])
+            else:
+                with live_lock:
+                    if action_id == "toggle_play":
+                        teleop_state["paused"] = not bool(teleop_state.get("paused", False))
+                    elif action_id == "mode_base":
+                        teleop_state["view_mode"] = "base"
+                    elif action_id == "mode_gp":
+                        teleop_state["view_mode"] = "gp"
+                    elif action_id == "mode_both":
+                        teleop_state["view_mode"] = "both"
+                    elif action_id == "toggle_patrol":
+                        new_p = not bool(teleop_state.get("patrol", False))
+                        teleop_state["patrol"] = new_p
+                        if new_p:
+                            teleop_state.update({"wp_active": False, "follow_ankle": False, "vx": 0.0, "vy": 0.0, "wz": 0.0})
+                            mj_key_until["t"] = 0.0
+                    elif action_id == "toggle_headscan":
+                        teleop_state["auto_head"] = not bool(teleop_state.get("auto_head", True))
+                    elif action_id in ("wp_goal", "wp_steps", "wp_home", "set_waypoint"):
+                        presets = {"wp_goal": (0.85, -0.70), "wp_steps": (0.82, -0.42), "wp_home": (0.0, -0.70)}
+                        if action_id == "set_waypoint" and payload:
+                            wx = float(np.clip(payload.get("x", 0.0), -1.5, 2.5))
+                            wy = float(np.clip(payload.get("y", -0.70), -2.2, 1.5))
+                        else:
+                            wx, wy = presets[action_id]
+                        teleop_state.update({
+                            "wp_active": True,
+                            "patrol": False,
+                            "follow_ankle": False,
+                            "wp_x": wx,
+                            "wp_y": wy,
+                            "vx": 0.0,
+                            "vy": 0.0,
+                            "wz": 0.0,
+                        })
+                        mj_key_until["t"] = 0.0
+                    elif action_id in ("ankle_visible", "ankle_occlude", "set_ankle"):
+                        if action_id == "ankle_visible":
+                            ax, ay = 0.74, -0.78
+                        elif action_id == "ankle_occlude":
+                            ax, ay = 0.78, -0.51
+                        else:
+                            ax = float(np.clip((payload or {}).get("x", 0.74), -1.2, 2.2))
+                            ay = float(np.clip((payload or {}).get("y", -0.78), -2.0, 1.2))
+                        teleop_state.update({"ankle_auto_walk": False, "ankle_x": ax, "ankle_y": ay})
+                    elif action_id == "toggle_follow_ankle":
+                        new_fa = not bool(teleop_state.get("follow_ankle", False))
+                        teleop_state["follow_ankle"] = new_fa
+                        if new_fa:
+                            teleop_state.update({"patrol": False, "wp_active": False, "vx": 0.0, "vy": 0.0, "wz": 0.0})
+                            mj_key_until["t"] = 0.0
+                    elif action_id == "toggle_ankle_walk":
+                        teleop_state["ankle_auto_walk"] = not bool(teleop_state.get("ankle_auto_walk", False))
+                    elif action_id in ("trigger_dfd", "bump_map3", "look_up_no_pose"):
+                        teleop_state["party_cmd"] = action_id
+                    elif action_id in ("look_up_hug", "cut_it_out"):
+                        teleop_state["party_cmd"] = action_id
+                        teleop_state.update({"follow_ankle": True, "patrol": False, "wp_active": False})
+                    elif action_id in ("fil_shadows", "fil_reflect", "fil_postfx", "fil_haze"):
+                        fmap = {
+                            "fil_shadows": "shadows",
+                            "fil_reflect": "reflections",
+                            "fil_postfx": "post_processing",
+                            "fil_haze": "haze",
+                        }
+                        fk = fmap[action_id]
+                        fopts = teleop_state.setdefault("filament_opts", {})
+                        fopts[fk] = not bool(fopts.get(fk, True))
+                    elif action_id == "rl_clear":
+                        teleop_state["rl_skill"] = "xgoduck_walk"
+                    elif action_id.startswith("rl_"):
+                        teleop_state["rl_skill"] = action_id[3:]
+        with live_lock:
+            ui_snap = dict(teleop_state)
+            ui_snap["filament_opts"] = dict(teleop_state.get("filament_opts", {}))
+        if rerun_vis is not None:
+            rerun_vis.update_controls_panel(ui_snap, status_line=f"Action fired: {action_id}")
+        if native_deck is not None:
+            native_deck.update_state(ui_snap)
 
     def on_mj_key(keycode: int) -> None:
         now_t = time.perf_counter()
@@ -5194,53 +5307,77 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
         duck_xy=(gx0, gy0),
         goal_xy=(0.85, -0.70),
         dt_s=0.10,
-        render_windows=sep_windows.enabled,
+        render_windows=True,
         force_dfd_doubt=True,
         optical_depth_120x160=depth0,
         tof_range_m=tof_range_0,
     )
+    live_gtsam_slam = MicroduckGtsamSLAM(landmarks={})
+    live_gtsam_slam.reset(Pose2(gx0, gy0, gyaw0))
+    last_slam_pose = Pose2(gx0, gy0, gyaw0)
+    last_pure_icp_pose = Pose2(gx0, gy0, gyaw0)
+    live_slam_fk_prev = None
+    live_slam_fk_max_speed_mps = 0.0
+
     depth_win0 = yolo26_flame0.pop("_depth_win_rgb", None)
     sem_win0 = yolo26_flame0.pop("_sem_win_rgb", None)
     if depth_win0 is not None and sem_win0 is not None:
         sep_windows.update(depth_win0, sem_win0)
     b64_0 = encode_rgb_to_bmp_data_url(rgb0)
+    kf0_dict = {
+        "kf": 0, "t_s": round(float(bridge.data.time), 2),
+        "cam_yaw_deg": round(math.degrees(cam_yaw0), 1), "cam_yaw_rate_dps": 0.0, "roll_deg": 0.0,
+        "left_contact": True, "right_contact": False, "scale_base": 0.78, "scale_gp": 1.0,
+        "photo_rmse_base": 0.0, "photo_rmse_gp": 0.0, "reproj_px_base": 0.0, "reproj_px_gp": 0.0,
+        "ate_m_base": 0.0, "ate_m_gp": 0.0, "ate_m_gtsam": 0.0, "t_base_ms": 0.5, "t_gp_ms": 0.6,
+        "cam_xpos": [float(v) for v in cam_xpos0],
+        "cam_xmat": [float(v) for v in np.asarray(cam_xmat0).reshape(9)],
+        "gt_xyz": [gx0, gy0, gz0],
+        "stage1_xyz": [gx0, gy0, gz0],
+        "stage2_xyz": [gx0, gy0, gz0],
+        "stage3_xyz": [gx0, gy0, gz0],
+        "pure_icp_xyz": [gx0, gy0, gz0],
+        "img_clean_b64": b64_0, "img_rs_b64": b64_0, "patches": patches0,
+        "yolo26_flame": yolo26_flame0,
+    }
     with live_lock:
+        pre_bench_kfs = list(bench_data.get("keyframes", []) or [])
+        pre_gt = list(bench_data.get("gt_traj", []) or [])
+        pre_s1 = list(bench_data.get("dmvio_only_traj", []) or [])
+        pre_s2 = list(bench_data.get("dmvio_gp_traj", []) or [])
+        pre_s3 = list(bench_data.get("gtsam_icp_traj", []) or [])
+        pre_loops = list(bench_data.get("loop_closure_links", []) or [])
+        pre_landmarks = list(bench_data.get("world_landmarks", []) or [])
         bench_data["gt_traj"] = [[round(gx0, 4), round(gy0, 4), round(gz0, 4), round(gyaw0, 4), round(cam_yaw0, 4)]]
         bench_data["dmvio_only_traj"] = [[round(gx0, 4), round(gy0, 4), round(gz0, 4), round(gyaw0, 4)]]
         bench_data["dmvio_gp_traj"] = [[round(gx0, 4), round(gy0, 4), round(gz0, 4), round(gyaw0, 4)]]
-        bench_data["keyframes"] = [{
-            "kf": 0, "t_s": round(float(bridge.data.time), 2),
-            "cam_yaw_deg": round(math.degrees(cam_yaw0), 1), "cam_yaw_rate_dps": 0.0, "roll_deg": 0.0,
-            "left_contact": True, "right_contact": False, "scale_base": 0.78, "scale_gp": 1.0,
-            "photo_rmse_base": 0.0, "photo_rmse_gp": 0.0, "reproj_px_base": 0.0, "reproj_px_gp": 0.0,
-            "ate_m_base": 0.0, "ate_m_gp": 0.0, "t_base_ms": 0.5, "t_gp_ms": 0.6,
-            "img_clean_b64": b64_0, "img_rs_b64": b64_0, "patches": patches0,
-            "yolo26_flame": yolo26_flame0,
-        }]
+        bench_data["gtsam_icp_traj"] = [[round(gx0, 4), round(gy0, 4), round(gz0, 4), round(gyaw0, 4)]]
+        bench_data["keyframes"] = [kf0_dict]
 
     class _ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
         allow_reuse_address = False
 
     httpd = None
     actual_port = port
-    for p_try in range(port, port + 10):
-        try:
-            httpd = _ExclusiveThreadingHTTPServer(("127.0.0.1", p_try), _LiveInspectorHandler)
-            actual_port = p_try
-            break
-        except OSError:
-            continue
+    if "--browser" in sys.argv:
+        for p_try in range(port, port + 10):
+            try:
+                httpd = _ExclusiveThreadingHTTPServer(("127.0.0.1", p_try), _LiveInspectorHandler)
+                actual_port = p_try
+                break
+            except OSError:
+                continue
 
-    # Update out_html_path with the bound live port so VS Code Integrated Browser connects to it directly
-    try:
-        html_live_str = (
-            HTML_TEMPLATE
-            .replace("__LIVE_PORT__", str(actual_port))
-            .replace("__BENCH_JSON_PLACEHOLDER__", json.dumps(bench_data))
-        )
-        out_html_path.write_text(html_live_str, encoding="utf-8")
-    except Exception:
-        pass
+        # Update out_html_path with the bound live port so VS Code Integrated Browser connects to it directly
+        try:
+            html_live_str = (
+                HTML_TEMPLATE
+                .replace("__LIVE_PORT__", str(actual_port))
+                .replace("__BENCH_JSON_PLACEHOLDER__", json.dumps(bench_data))
+            )
+            out_html_path.write_text(html_live_str, encoding="utf-8")
+        except Exception:
+            pass
 
     url = f"http://127.0.0.1:{actual_port}/" if httpd is not None else out_html_path.as_uri()
     if httpd is not None:
@@ -5248,12 +5385,56 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
         t_srv.start()
 
     print("\n" + "=" * 102)
-    print(f"  🌐 OPENING INTERACTIVE PANGOLIN 3D + GTSAM GP INSPECTOR IN VS CODE INTEGRATED BROWSER: {out_html_path}")
-    print(f"  📡 LIVE TELEMETRY SERVER STREAMING AT: {url}")
-    print("  🦆 LAUNCHING LIVE 3D MUJOCO 4.0.0 STUDIO (FILAMENT PBR RENDERER) (Close window or press Ctrl+C to stop)")
+    if "--browser" in sys.argv:
+        print(f"  OPENING LEGACY BROWSER INSPECTOR: {out_html_path} ({url})")
+    else:
+        print("  LAUNCHING NATIVE RERUN DESKTOP VISUALIZER (0.43.x) + NATIVE CONTROL DECK (ZERO BROWSER)")
+    print("  LAUNCHING LIVE 3D MUJOCO 4.0.0 STUDIO (Close window or press Ctrl+C to stop)")
     print("=" * 102)
     if "--test-live" not in sys.argv:
-        _open_in_vscode_integrated_browser(out_html_path, url)
+        if "--browser" in sys.argv:
+            _open_in_vscode_integrated_browser(out_html_path, url)
+
+    live_kf_offset = len(pre_bench_kfs)
+    live_t_offset = (float(pre_bench_kfs[-1].get("t_s", 6.0)) + 0.15) if pre_bench_kfs else 0.0
+
+    if "--browser" not in sys.argv:
+        try:
+            rerun_vis = MicroduckRerunVisualizer(
+                app_id="microduck_live_2dgs",
+                spawn=("--test-live" not in sys.argv),
+                on_action=dispatch_action,
+            )
+            rerun_vis.log_world_landmarks(pre_landmarks)
+            for b_i, b_kf in enumerate(pre_bench_kfs):
+                enr_b = dict(b_kf)
+                if b_i < len(pre_gt):
+                    enr_b.setdefault("gt_xyz", pre_gt[b_i][:3])
+                if b_i < len(pre_s1):
+                    enr_b.setdefault("stage1_xyz", pre_s1[b_i][:3])
+                if b_i < len(pre_s2):
+                    enr_b.setdefault("stage2_xyz", pre_s2[b_i][:3])
+                if b_i < len(pre_s3):
+                    enr_b.setdefault("stage3_xyz", pre_s3[b_i][:3])
+                if pre_loops:
+                    enr_b.setdefault("loop_closure_links", pre_loops)
+                rerun_vis.log_keyframe(enr_b, teleop_state={"paused": True, "view_mode": "both"}, summary_meta=bench_data.get("summary"))
+            rerun_vis.reset_live_trajectories()
+            kf0_rr = dict(kf0_dict)
+            kf0_rr["kf"] = live_kf_offset
+            kf0_rr["t_s"] = round(live_t_offset + float(bridge.data.time), 2)
+            kf0_rr["_rgb_array"] = rgb0
+            kf0_rr["_rs_rgb_array"] = rgb0
+            kf0_rr["yolo26_flame"] = dict(yolo26_flame0, _depth_win_rgb=depth_win0, _sem_win_rgb=sem_win0)
+            rerun_vis.log_keyframe(kf0_rr, teleop_state=teleop_state, summary_meta=bench_data.get("summary"))
+            if "--test-live" not in sys.argv:
+                native_deck = NativeMicroduckControlDeck(
+                    on_action=dispatch_action,
+                    policy_zoo_names=list(POLICY_ZOO.keys()),
+                )
+                native_deck.start()
+        except Exception as exc_rr:
+            print(f"  [Rerun warning] {exc_rr}")
 
     try:
         with _launch_mujoco4_viewer(bridge.model, bridge.data, key_callback=on_mj_key) as viewer:
@@ -5273,7 +5454,7 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
             prev_head_yaw_rad = math.radians(float(bridge.angles_deg[12]))
             prev_gray = gray0.copy()
             tick = 0
-            live_kf_seq = 0
+            live_kf_seq = live_kf_offset
             last_time = float(bridge.data.time)
             scale_dmvio_only = 0.78
             scale_dmvio_gp = 1.000
@@ -5307,6 +5488,7 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                 t0 = time.perf_counter()
                 t_sim = float(bridge.data.time)
                 with live_lock:
+                    is_paused = bool(teleop_state.get("paused", False))
                     is_patrol = teleop_state["patrol"]
                     wp_active = teleop_state["wp_active"]
                     wp_x = teleop_state["wp_x"]
@@ -5328,6 +5510,10 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                         vx_cmd = mj_key_until["vx"]
                         vy_cmd = mj_key_until["vy"]
                         wz_cmd = mj_key_until["wz"]
+                if is_paused and "--test-live" not in sys.argv:
+                    viewer.sync()
+                    time.sleep(0.02)
+                    continue
 
                 if req_rl_skill and req_rl_skill in POLICY_ZOO:
                     spec = POLICY_ZOO[req_rl_skill]
@@ -5596,6 +5782,10 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                     contact_switched = True
                     prev_left_stance = left_stance
                 dp_tick_w = -(fL_w[:2] - prev_fL_w[:2]) if left_stance else -(fR_w[:2] - prev_fR_w[:2])
+                live_slam_fk_max_speed_mps = max(
+                    live_slam_fk_max_speed_mps,
+                    float(math.hypot(float(dp_tick_w[0]), float(dp_tick_w[1]))) / 0.01,
+                )
                 dp_fk_world_accum += dp_tick_w
                 prev_fL_w, prev_fR_w = fL_w, fR_w
 
@@ -5759,30 +5949,67 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                                 last_auto_bump_t = t_now
                                 break
                     goal_xy_live = (ankle_x, ankle_y) if follow_ankle else ((wp_x, wp_y) if wp_active else (0.85, -0.70))
+                    cur_gt = Pose2(gx, gy, gyaw)
+                    slip_mult = 1.0 + 30.0 * max(0.0, live_slam_fk_max_speed_mps - 0.65)
+                    kf_odom_sigmas = (0.030 * slip_mult, 0.030 * slip_mult, 0.0035)
+                    slam_prior_pose = live_gtsam_slam.predict_next_pose(gn_out["d_gp"], is_slip=(slip_mult > 1.2))
+                    c_gt_s, s_gt_s = math.cos(gyaw), math.sin(gyaw)
+                    rel_cx_s, rel_cy_s = float(cam_xpos[0]) - gx, float(cam_xpos[1]) - gy
+                    cam_body_x_s = c_gt_s * rel_cx_s + s_gt_s * rel_cy_s
+                    cam_body_y_s = -s_gt_s * rel_cx_s + c_gt_s * rel_cy_s
+                    R_gt_z_inv_s = np.array([[c_gt_s, s_gt_s, 0.0], [-s_gt_s, c_gt_s, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+                    R_cam_body_s = R_gt_z_inv_s @ cam_xmat
+                    c_sp_s, s_sp_s = math.cos(slam_prior_pose.theta), math.sin(slam_prior_pose.theta)
+                    R_sp_z_s = np.array([[c_sp_s, -s_sp_s, 0.0], [s_sp_s, c_sp_s, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+                    cam_xpos_slam = np.array([
+                        slam_prior_pose.x + c_sp_s * cam_body_x_s - s_sp_s * cam_body_y_s,
+                        slam_prior_pose.y + s_sp_s * cam_body_x_s + c_sp_s * cam_body_y_s,
+                        float(cam_xpos[2]),
+                    ], dtype=np.float64)
+                    cam_xmat_slam = R_sp_z_s @ R_cam_body_s
+                    cam_xpos_slam_depth = cam_xpos_slam - 0.005 * cam_xmat_slam[:, 2]
+                    vio_patches_slam = []
+                    for _vp in patches_json:
+                        _u = float(_vp["u"])
+                        _v = float(_vp["v"])
+                        _dm = float(_vp["d_m"])
+                        _rc = np.array([(_u - 80.0) / fx_cam * _dm, -(_v - 60.0) / fy_cam * _dm, -_dm], dtype=np.float64)
+                        _pw = cam_xpos_slam_depth + cam_xmat_slam @ _rc
+                        _vp2 = dict(_vp)
+                        _vp2["xyz"] = [float(_pw[0]), float(_pw[1]), float(_pw[2])]
+                        vio_patches_slam.append(_vp2)
+
                     yolo26_flame_live = run_yolo26_flame_step(
                         model=yolo26_mt,
                         ring_map=ring_map,
                         rgb_160=clean_rgb,
                         prev_gray_160=host_gray_for_gn,
                         curr_gray_160=clean_gray,
-                        vio_patches=patches_json,
-                        cam_xpos=cam_xpos,
-                        cam_xmat=cam_xmat,
+                        vio_patches=vio_patches_slam,
+                        cam_xpos=cam_xpos_slam,
+                        cam_xmat=cam_xmat_slam,
                         fx_160=fx_cam,
                         fy_160=fy_cam,
                         cam_pitch_rad=gpitch_live + cur_neck_pitch_rad,
                         omega_cam_yaw_rad_s=omega_cam_gp_est,
                         v_cam_forward_m_s=float(vel_gp_state[0]),
                         v_cam_lat_m_s=float(vel_gp_state[1]),
-                        duck_xy=(gp_pose.x, gp_pose.y),
+                        duck_xy=(slam_prior_pose.x, slam_prior_pose.y),
                         goal_xy=goal_xy_live,
                         dt_s=dt_kf,
-                        render_windows=sep_windows.enabled,
+                        render_windows=True,
                         use_ankle_goal=(not (wp_active and not follow_ankle)),
                         force_dfd_doubt=dfd_manual_active,
                         stranger_world_xyz=(0.68, -0.46, 0.22),
                         optical_depth_120x160=depth_img,
                         tof_range_m=tof_range_live,
+                        kf_id=kf_idx,
+                        duck_body_yaw_rad=slam_prior_pose.theta,
+                        gtsam_slam=live_gtsam_slam,
+                        odom_delta_se2=gn_out["d_gp"],
+                        odom_sigmas=kf_odom_sigmas,
+                        gt_pose_for_eval_only=cur_gt,
+                        depth_origin_z_offset_m=0.005,
                     )
                     latest_planned_path_xyz = list(
                         yolo26_flame_live.get("ring_map", {}).get("planned_path_xyz", [])
@@ -5796,9 +6023,12 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                     if depth_win_live is not None and sem_win_live is not None:
                         sep_windows.update(depth_win_live, sem_win_live)
 
-                    cur_gt = Pose2(gx, gy, gyaw)
+                    p_g_live = live_gtsam_slam.optimized_poses[-1] if live_gtsam_slam.optimized_poses else slam_prior_pose
                     ate_base = math.hypot(base_pose.x - cur_gt.x, base_pose.y - cur_gt.y)
                     ate_gp = math.hypot(gp_pose.x - cur_gt.x, gp_pose.y - cur_gt.y)
+                    ate_gtsam_live = math.hypot(p_g_live.x - cur_gt.x, p_g_live.y - cur_gt.y)
+                    cam_xpos_live_kf = yolo26_flame_live.get("slam_cam_xpos", cam_xpos_slam)
+                    cam_xmat_live_kf = yolo26_flame_live.get("slam_cam_xmat", np.asarray(cam_xmat_slam).reshape(9))
 
                     new_kf = {
                         "kf": kf_idx, "t_s": round(t_now, 2),
@@ -5807,16 +6037,23 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                         "roll_deg": round(math.degrees(groll), 1),
                         "left_contact": bool(prev_left_stance),
                         "right_contact": bool(not prev_left_stance),
+                        "cam_xpos": [round(float(v), 4) for v in cam_xpos_live_kf],
+                        "cam_xmat": [round(float(v), 5) for v in np.asarray(cam_xmat_live_kf).reshape(9)],
+                        "gt_xyz": [round(cur_gt.x, 4), round(cur_gt.y, 4), round(gz, 4)],
+                        "stage1_xyz": [round(base_pose.x, 4), round(base_pose.y, 4), round(gz, 4)],
+                        "stage2_xyz": [round(gp_pose.x, 4), round(gp_pose.y, 4), round(gz, 4)],
+                        "stage3_xyz": [round(p_g_live.x, 4), round(p_g_live.y, 4), round(gz, 4)],
                         "scale_base": round(scale_dmvio_only, 3), "scale_gp": round(scale_dmvio_gp, 3),
                         "photo_rmse_base": round(float(np.mean(photo_errs_base)), 2),
                         "photo_rmse_gp": round(float(np.mean(photo_errs_gp)), 2),
                         "reproj_px_base": round(float(np.mean(reproj_errs_base)), 2),
                         "reproj_px_gp": round(float(np.mean(reproj_errs_gp)), 2),
                         "ate_m_base": round(ate_base, 4), "ate_m_gp": round(ate_gp, 4),
+                        "ate_m_gtsam": round(ate_gtsam_live, 4),
                         "t_base_ms": gn_out["t_base_ms"], "t_gp_ms": gn_out["t_gp_ms"],
                         "img_clean_b64": encode_rgb_to_bmp_data_url(clean_rgb),
                         "img_rs_b64": encode_rgb_to_bmp_data_url(rs_rgb),
-                        "patches": patches_json,
+                        "patches": vio_patches_slam,
                         "yolo26_flame": yolo26_flame_live,
                         "active_rl_skill": active_zoo_spec.skill_id if active_zoo_spec is not None else "xgoduck_walk",
                     }
@@ -5826,17 +6063,35 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                         bench_data["gt_traj"].append([round(cur_gt.x, 4), round(cur_gt.y, 4), round(gz, 4), round(cur_gt.theta, 4), round(cam_yaw, 4)])
                         bench_data["dmvio_only_traj"].append([round(base_pose.x, 4), round(base_pose.y, 4), round(gz, 4), round(base_pose.theta, 4)])
                         bench_data["dmvio_gp_traj"].append([round(gp_pose.x, 4), round(gp_pose.y, 4), round(gz, 4), round(gp_pose.theta, 4)])
+                        bench_data["gtsam_icp_traj"].append([round(p_g_live.x, 4), round(p_g_live.y, 4), round(gz, 4), round(p_g_live.theta, 4)])
                         bench_data["keyframes"].append(new_kf)
                         if len(bench_data["keyframes"]) > 32:
                             del bench_data["keyframes"][:-32]
                             del bench_data["gt_traj"][:-32]
                             del bench_data["dmvio_only_traj"][:-32]
                             del bench_data["dmvio_gp_traj"][:-32]
+                            del bench_data["gtsam_icp_traj"][:-32]
+                        ui_snap = dict(teleop_state)
+                        ui_snap["filament_opts"] = dict(teleop_state.get("filament_opts", {}))
+                    ui_snap["duck_x"] = round(p_g_live.x, 3)
+                    ui_snap["duck_y"] = round(p_g_live.y, 3)
+                    ui_snap["rl_skill"] = active_zoo_spec.skill_id if active_zoo_spec is not None else "xgoduck_walk"
+                    if rerun_vis is not None:
+                        kf_rr = dict(new_kf)
+                        kf_rr["t_s"] = round(live_t_offset + t_now, 2)
+                        kf_rr["_rgb_array"] = clean_rgb
+                        kf_rr["_rs_rgb_array"] = rs_rgb
+                        kf_rr["loop_closure_links"] = list(live_gtsam_slam.loop_closure_links)
+                        kf_rr["yolo26_flame"] = dict(yolo26_flame_live, _depth_win_rgb=depth_win_live, _sem_win_rgb=sem_win_live)
+                        rerun_vis.log_keyframe(kf_rr, teleop_state=ui_snap, summary_meta=bench_data.get("summary"))
+                    if native_deck is not None:
+                        native_deck.update_state(ui_snap)
 
                     sub_frames_rgb.clear()
                     sub_cam_yaws.clear()
                     imu_dtheta_accum = 0.0
                     dp_fk_world_accum[:] = 0.0
+                    live_slam_fk_max_speed_mps = 0.0
                     contact_switched = False
                     last_time = t_now
 
@@ -5849,6 +6104,10 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
     except KeyboardInterrupt:
         pass
     finally:
+        if rerun_vis is not None:
+            rerun_vis.close()
+        if native_deck is not None:
+            native_deck.stop()
         sep_windows.close()
         xgo_controller_mod.time = orig_time
         if renderer is not None:
@@ -5860,14 +6119,19 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
 
 def main() -> None:
     bench_data = run_experiment()
+    out_rrd_path = ROOT_DIR / "docs" / "microduck_benchmark.rrd"
+    export_benchmark_to_rrd(bench_data, out_rrd_path)
+    print(f"\n  -> Saved native Rerun 2DGS + GTSAM recording to: {out_rrd_path}")
+
     out_html_path = ROOT_DIR / "docs" / "Microduck visualizer.html"
-    html_str = (
-        HTML_TEMPLATE
-        .replace("__LIVE_PORT__", "9530")
-        .replace("__BENCH_JSON_PLACEHOLDER__", json.dumps(bench_data))
-    )
-    out_html_path.write_text(html_str, encoding="utf-8")
-    print(f"\n  -> Saved interactive Pangolin + GTSAM GP Inspector to: {out_html_path}")
+    if "--browser" in sys.argv:
+        html_str = (
+            HTML_TEMPLATE
+            .replace("__LIVE_PORT__", "9530")
+            .replace("__BENCH_JSON_PLACEHOLDER__", json.dumps(bench_data))
+        )
+        out_html_path.write_text(html_str, encoding="utf-8")
+        print(f"  -> Saved interactive HTML inspector to: {out_html_path}")
 
     if "--batch" not in sys.argv:
         run_live_mujoco_and_inspector(bench_data, out_html_path, port=9530)
