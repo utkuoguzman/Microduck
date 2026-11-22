@@ -233,9 +233,9 @@ def _action_active(action_id: str, teleop_state: Dict[str, Any]) -> bool:
 
 
 class MicroduckRerunVisualizer:
-    """Real-time Rerun 0.43.x visualizer + clickable control & waypoint poller."""
+    """Real-time Rerun 0.43.x visualizer + clickable D* Lite waypoint poller."""
 
-    GRID_N = 12
+    GRID_N = 24
     SPAN_M = 2.40
 
     def __init__(
@@ -281,6 +281,12 @@ class MicroduckRerunVisualizer:
                 default_blueprint=self.blueprint,
                 recording=self.rec,
             )
+            rr.send_blueprint(
+                self.blueprint,
+                make_active=True,
+                make_default=True,
+                recording=self.rec,
+            )
             self._init_viewer_client()
 
         self._log_static_setup()
@@ -317,19 +323,37 @@ class MicroduckRerunVisualizer:
 
     @staticmethod
     def build_blueprint() -> rrb.Blueprint:
-        """Construct the multi-panel Rerun Blueprint mirroring all Microduck views."""
+        """Construct the multi-panel Rerun Blueprint matching the requested layout:
+        - Left: Head Camera + 4 Layers of the Map (top), Telemetry + Event Log tabs (bottom)
+        - Right Row 1: Individual YOLO26 panels (LUT+DfD, Metric Depth+ToF, Seg+Pose, Macroblock)
+        - Right Row 2: Single wide Depth from Defocus (2-Step Thin-Lens DfD) panel
+        - Right Row 3: Individual Map panels (Truncated 2DGS, MAP2+MAP3, D* Lite Costmap)
+        """
         map_layers = rrb.Spatial3DView(
             name="4 Layers of the Map",
             origin="world",
             background=[8, 12, 22],
             line_grid=rrb.LineGrid3D(spacing=0.25, color=[42, 56, 82, 130]),
+            overrides={
+                "world/map/cells_flat": rrb.EntityBehavior(visible=False),
+                "world/map/cells_curb": rrb.EntityBehavior(visible=False),
+                "world/map/cells_overhang": rrb.EntityBehavior(visible=False),
+                "world/map/cells_blocked": rrb.EntityBehavior(visible=False),
+                "world/map/cells_cliff": rrb.EntityBehavior(visible=False),
+                "world/map/cells_unknown": rrb.EntityBehavior(visible=False),
+            },
         )
-        dstar_view = rrb.Spatial2DView(
-            name="D* Lite 2.5D Costmap (Click Waypoint)",
-            origin="dstar_grid",
-            background=[7, 12, 22],
-            visual_bounds=rrb.VisualBounds2D(x_range=[0.0, 480.0], y_range=[0.0, 480.0]),
+        head_cam = rrb.Spatial2DView(
+            name="Head Camera + VIO / Flow / Depth / Sem",
+            origin="camera",
+            visual_bounds=rrb.VisualBounds2D(x_range=[0.0, 160.0], y_range=[0.0, 120.0]),
+            overrides={
+                "camera/rgb_rolling_shutter": rrb.EntityBehavior(visible=False),
+                "camera/ewa_surfels": rrb.EntityBehavior(visible=False),
+            },
         )
+
+        # Left bottom tabs
         ts_ate = rrb.TimeSeriesView(
             name="ATE Error (m)",
             origin="metrics/ate",
@@ -347,51 +371,99 @@ class MicroduckRerunVisualizer:
             name="YOLO26, DfD & GTSAM",
             origin="metrics/perception",
         )
-        head_cam = rrb.Spatial2DView(
-            name="Head Camera + VIO / Flow / Depth / Sem",
-            origin="camera",
-            visual_bounds=rrb.VisualBounds2D(x_range=[0.0, 160.0], y_range=[0.0, 120.0]),
-            overrides={
-                "camera/rgb_rolling_shutter": rrb.EntityBehavior(visible=False),
-                "camera/ewa_surfels": rrb.EntityBehavior(visible=False),
-            },
-        )
-        win_depth = rrb.Spatial2DView(
-            name="YOLO26 Win 1 (Depth + Map 1)",
-            origin="windows/depth_win",
-        )
-        win_sem = rrb.Spatial2DView(
-            name="YOLO26 Win 2 (Sem + Map 2/3 + Ankle)",
-            origin="windows/sem_win",
-        )
-        controls_view = rrb.Spatial2DView(
-            name="Interactive Controls (Click Tiles)",
-            origin="controls",
-            background=[11, 17, 30],
-            visual_bounds=rrb.VisualBounds2D(x_range=[0.0, 960.0], y_range=[0.0, 450.0]),
-        )
-        summary_doc = rrb.TextDocumentView(
-            name="Telemetry & Stage RMSE",
-            origin="telemetry/summary",
-        )
         event_log = rrb.TextLogView(
             name="Event & Action Log",
             origin="telemetry/log",
         )
 
+        # Right Row 1: Individual YOLO26 panels (3 panels: Metric Depth+ToF, Seg+Static/Dyn, Pose+Ankle)
+        yolo_metric_view = rrb.Spatial2DView(
+            name="YOLO26 Metric Depth + ToF",
+            origin="windows/yolo_depth_metric",
+            background=[9, 14, 26],
+        )
+        yolo_seg_dyn_view = rrb.Spatial2DView(
+            name="YOLO26n-Seg + Static/Dynamic [S/D]",
+            origin="windows/yolo_seg_dyn",
+            background=[9, 14, 26],
+        )
+        yolo_pose_ankle_view = rrb.Spatial2DView(
+            name="YOLO26n-Pose + Ankle Estimation",
+            origin="windows/yolo_pose_ankle",
+            background=[9, 14, 26],
+        )
+
+        # Right Row 2: Optical Flow + Depth from Defocus side-by-side
+        opt_flow_view = rrb.Spatial2DView(
+            name="Optical Flow (VC4 16x12)",
+            origin="windows/optical_flow",
+            background=[10, 15, 29],
+        )
+        dfd_view = rrb.Spatial2DView(
+            name="Depth from Defocus (2-Step Thin-Lens DfD)",
+            origin="windows/dfd_win",
+            background=[10, 15, 29],
+        )
+
+        # Right Row 3: Individual Map panels
+        map1_view = rrb.Spatial2DView(
+            name="MAP 1: Truncated 2DGS",
+            origin="windows/map1_2dgs",
+            background=[7, 12, 22],
+        )
+        map23_view = rrb.Spatial2DView(
+            name="MAP 2 + MAP 3 (Dyn + Occ)",
+            origin="windows/map23_occ",
+            background=[7, 12, 22],
+        )
+        dstar_view = rrb.Spatial2DView(
+            name="D* Lite 2.5D Costmap (Click Waypoint)",
+            origin="dstar_grid",
+            background=[7, 12, 22],
+            visual_bounds=rrb.VisualBounds2D(x_range=[0.0, 480.0], y_range=[0.0, 480.0]),
+            overrides={
+                "dstar_grid/costmap": rrb.EntityBehavior(interactive=False),
+            },
+        )
+
+        left_top = rrb.Horizontal(
+            head_cam,
+            map_layers,
+            column_shares=[0.42, 0.58],
+        )
         left_col = rrb.Vertical(
-            rrb.Tabs(map_layers, dstar_view, name="Spatial Maps"),
-            rrb.Tabs(ts_ate, ts_vio, ts_imu, ts_perc, name="Real-Time Telemetry Plots"),
+            left_top,
+            rrb.Tabs(ts_ate, ts_vio, ts_imu, ts_perc, event_log, name="Real-Time Telemetry & Logs"),
             row_shares=[0.68, 0.32],
         )
+        right_row1_yolo = rrb.Horizontal(
+            yolo_metric_view,
+            yolo_seg_dyn_view,
+            yolo_pose_ankle_view,
+            column_shares=[0.34, 0.33, 0.33],
+            name="YOLO26 Heads",
+        )
+        right_row2_flow_dfd = rrb.Horizontal(
+            opt_flow_view,
+            dfd_view,
+            column_shares=[0.34, 0.66],
+            name="Optical Flow & Depth from Defocus",
+        )
+        right_row3_maps = rrb.Horizontal(
+            map1_view,
+            map23_view,
+            dstar_view,
+            column_shares=[0.33, 0.33, 0.34],
+            name="2D Maps (Truncated 2DGS | MAP2+MAP3 | D* Lite)",
+        )
         right_col = rrb.Vertical(
-            rrb.Tabs(head_cam, win_depth, win_sem, name="Head Perception"),
-            controls_view,
-            rrb.Tabs(summary_doc, event_log, name="Status & Logs"),
-            row_shares=[0.36, 0.38, 0.26],
+            right_row1_yolo,
+            right_row2_flow_dfd,
+            right_row3_maps,
+            row_shares=[0.33, 0.32, 0.35],
         )
         return rrb.Blueprint(
-            rrb.Horizontal(left_col, right_col, column_shares=[0.57, 0.43]),
+            rrb.Horizontal(left_col, right_col, column_shares=[0.50, 0.50]),
             rrb.BlueprintPanel(expanded=True),
             rrb.SelectionPanel(expanded=False),
             rrb.TimePanel(expanded=True),
@@ -441,7 +513,7 @@ class MicroduckRerunVisualizer:
                     key = (ep_norm, inst)
                     if key != self._last_selected_key:
                         self._last_selected_key = key
-                        dispatched = self._handle_entity_selection(ep_norm)
+                        dispatched = self._handle_entity_selection(ep_norm, inst)
                         if dispatched and self._clear_sel_cmd is not None:
                             try:
                                 self._client.run_command(self._clear_sel_cmd)
@@ -454,7 +526,7 @@ class MicroduckRerunVisualizer:
                 pass
             time.sleep(0.08)
 
-    def _handle_entity_selection(self, ep_norm: str) -> bool:
+    def _handle_entity_selection(self, ep_norm: str, inst: Optional[int] = None) -> bool:
         if self.on_action is None:
             return False
         if ep_norm.startswith("/controls/btn/"):
@@ -463,19 +535,27 @@ class MicroduckRerunVisualizer:
                 self.log_event(f"Rerun click -> {action_id}", level="INFO")
                 self.on_action(action_id, None)
                 return True
-        if ep_norm.startswith("/dstar_grid/waypoints/cell_"):
+        gx = gy = -1
+        if ep_norm == "/dstar_grid/waypoints" and inst is not None:
+            idx = int(inst)
+            if 0 <= idx < self.GRID_N * self.GRID_N:
+                gy, gx = divmod(idx, self.GRID_N)
+        elif ep_norm.startswith("/dstar_grid/waypoints/cell_"):
             tag = ep_norm[len("/dstar_grid/waypoints/cell_") :]
             parts = tag.split("_")
             if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
                 gx, gy = int(parts[0]), int(parts[1])
-                cx, cy = self._last_dstar_center
-                half = 0.5 * self.SPAN_M
-                cell_m = self.SPAN_M / float(self.GRID_N)
-                wx = cx - half + (gx + 0.5) * cell_m
-                wy = cy + half - (gy + 0.5) * cell_m
-                self.log_event(f"Rerun D* grid click -> goal=({wx:.2f}, {wy:.2f})", level="INFO")
-                self.on_action("set_waypoint", {"x": round(wx, 3), "y": round(wy, 3)})
-                return True
+        if 0 <= gx < self.GRID_N and 0 <= gy < self.GRID_N:
+            cx, cy = self._last_dstar_center
+            half = 0.5 * self.SPAN_M
+            cell_m = self.SPAN_M / float(self.GRID_N)
+            wx = cx - half + (gx + 0.5) * cell_m
+            wy = cy + half - (gy + 0.5) * cell_m
+            msg = f"Rerun D* grid click -> cell=({gx},{gy}) goal=({wx:+.2f}, {wy:+.2f})"
+            self.log_event(msg, level="INFO")
+            print(f"  [{msg}]")
+            self.on_action("set_waypoint", {"x": round(wx, 3), "y": round(wy, 3)})
+            return True
         return False
 
     def close(self) -> None:
@@ -537,105 +617,39 @@ class MicroduckRerunVisualizer:
         self.update_controls_panel({})
 
     def _log_static_controls_and_grid_boxes(self) -> None:
+        if self.on_action is None:
+            return
         rec = self.rec
-        if not self._controls_boxes_logged:
-            for action_id, label, _cat, (x0, y0, x1, y1), col in CONTROL_BUTTON_SPECS:
-                rr.log(
-                    f"controls/btn/{action_id}",
-                    rr.Boxes2D(
-                        mins=[[float(x0), float(y0)]],
-                        sizes=[[float(x1 - x0), float(y1 - y0)]],
-                        colors=[[col[0], col[1], col[2], 140]],
-                        labels=[label],
-                        show_labels=False,
-                        draw_order=10.0,
-                    ),
-                    static=True,
-                    recording=rec,
-                )
-            self._controls_boxes_logged = True
-
         if not self._grid_boxes_logged:
             step = 480.0 / float(self.GRID_N)
+            pts: List[List[float]] = []
+            lbls: List[str] = []
             for gy in range(self.GRID_N):
                 for gx in range(self.GRID_N):
-                    rr.log(
-                        f"dstar_grid/waypoints/cell_{gx}_{gy}",
-                        rr.Boxes2D(
-                            mins=[[gx * step + 1.0, gy * step + 1.0]],
-                            sizes=[[step - 2.0, step - 2.0]],
-                            colors=[[56, 189, 248, 28]],
-                            show_labels=False,
-                            draw_order=5.0,
-                        ),
-                        static=True,
-                        recording=rec,
-                    )
+                    pts.append([(gx + 0.5) * step, (gy + 0.5) * step])
+                    lbls.append(f"Set Goal ({gx},{gy})")
+            rr.log(
+                "dstar_grid/waypoints",
+                rr.Points2D(
+                    positions=np.array(pts, dtype=np.float32),
+                    radii=step * 0.52,
+                    colors=[[56, 189, 248, 22]],
+                    labels=lbls,
+                    show_labels=False,
+                    draw_order=25.0,
+                ),
+                static=True,
+                recording=rec,
+            )
             self._grid_boxes_logged = True
 
     def log_event(self, text: str, level: str = "INFO") -> None:
         rr.log("telemetry/log", rr.TextLog(str(text), level=level), recording=self.rec)
 
     def update_controls_panel(self, teleop_state: Dict[str, Any], status_line: str = "") -> None:
-        """Render the visual tile background underneath clickable controls/btn/* Boxes2D."""
-        sig = (
-            bool(teleop_state.get("paused", False)),
-            str(teleop_state.get("view_mode", "both")),
-            bool(teleop_state.get("patrol", False)),
-            bool(teleop_state.get("auto_head", False)),
-            bool(teleop_state.get("follow_ankle", False)),
-            bool(teleop_state.get("ankle_auto_walk", False)),
-            str(teleop_state.get("rl_skill", "")),
-            tuple(sorted((teleop_state.get("filament_opts", {}) or {}).items())),
-            round(float(teleop_state.get("vx", 0.0)), 2),
-            round(float(teleop_state.get("vy", 0.0)), 2),
-            round(float(teleop_state.get("wz", 0.0)), 2),
-            status_line,
-        )
-        if sig == self._last_teleop_sig:
-            return
-        self._last_teleop_sig = sig
-
-        W, H = 960, 450
-        img = Image.new("RGB", (W, H), (11, 17, 30))
-        draw = ImageDraw.Draw(img)
-        draw.rectangle([0, 0, W, 34], fill=(17, 28, 51))
-        draw.text(
-            (14, 10),
-            "MICRODUCK NATIVE RERUN CONTROLS  |  Click any tile below to fire action (or use Native Control Deck for WASD/31 RL skills)",
-            fill=(56, 189, 248),
-        )
-
-        for action_id, label, _cat, (x0, y0, x1, y1), col in CONTROL_BUTTON_SPECS:
-            active = _action_active(action_id, teleop_state)
-            fill_col = (
-                int(col[0] * 0.42 + 12),
-                int(col[1] * 0.42 + 16),
-                int(col[2] * 0.42 + 24),
-            ) if active else (24, 34, 54)
-            outline_col = (255, 255, 255) if active else col
-            draw.rounded_rectangle([x0, y0, x1, y1], radius=6, fill=fill_col, outline=outline_col, width=2)
-            draw.text((x0 + 8, y0 + 14), label, fill=(248, 250, 252) if active else (203, 213, 225))
-
-        vx = float(teleop_state.get("vx", 0.0))
-        vy = float(teleop_state.get("vy", 0.0))
-        wz = float(teleop_state.get("wz", 0.0))
-        hy = float(teleop_state.get("head_yaw", 0.0))
-        wp_x = float(teleop_state.get("wp_x", 0.0))
-        wp_y = float(teleop_state.get("wp_y", -0.70))
-        ax = float(teleop_state.get("ankle_x", 0.74))
-        ay = float(teleop_state.get("ankle_y", -0.78))
-        rl = str(teleop_state.get("rl_skill", "")) or "idle"
-        footer = (
-            f"Cmd: vx={vx:+.2f} vy={vy:+.2f} wz={wz:+.2f} headYaw={hy:+.2f}  |  "
-            f"WP=({wp_x:+.2f},{wp_y:+.2f})  |  Ankle=({ax:+.2f},{ay:+.2f})  |  RL={rl}"
-        )
-        draw.rectangle([16, 386, W - 16, 434], fill=(17, 25, 42), outline=(51, 65, 85))
-        draw.text((26, 396), footer, fill=(148, 163, 184))
-        if status_line:
-            draw.text((26, 414), status_line[:120], fill=(74, 222, 128))
-
-        rr.log("controls/panel_bg", rr.Image(np.asarray(img, dtype=np.uint8)), static=True, recording=self.rec)
+        """No-op: controls live exclusively in the browser Command Deck."""
+        _ = (teleop_state, status_line)
+        return
 
     def _log_2dgs_surfels(self, surfels: List[Dict[str, Any]]) -> None:
         if not surfels:
@@ -1027,11 +1041,181 @@ class MicroduckRerunVisualizer:
                 recording=rec,
             )
 
-        # Headless PIL perception windows (Window 1 Depth + Map1, Window 2 Sem + Map2/3 + Ankle)
-        if "_depth_win_rgb" in y26 and y26["_depth_win_rgb"] is not None:
-            rr.log("windows/depth_win", rr.Image(np.asarray(y26["_depth_win_rgb"], dtype=np.uint8)), recording=rec)
-        if "_sem_win_rgb" in y26 and y26["_sem_win_rgb"] is not None:
-            rr.log("windows/sem_win", rr.Image(np.asarray(y26["_sem_win_rgb"], dtype=np.uint8)), recording=rec)
+        # Individual perception & 2D map panels
+        dw = y26.get("_depth_win_rgb")
+        if dw is not None:
+            dw_arr = np.asarray(dw, dtype=np.uint8)
+            rr.log("windows/yolo_depth_metric", rr.Image(dw_arr[44:296, 314:632]), recording=rec)
+            rr.log("windows/map1_2dgs", rr.Image(dw_arr[44:296, 638:974]), recording=rec)
+        sw = y26.get("_sem_win_rgb")
+        if sw is not None:
+            sw_arr = np.asarray(sw, dtype=np.uint8)
+            rr.log("windows/map23_occ", rr.Image(sw_arr[44:296, 638:974]), recording=rec)
+
+        rgb_for_panels = np.asarray(img_clean, dtype=np.uint8) if img_clean is not None else np.zeros((120, 160, 3), dtype=np.uint8)
+        self._log_seg_dyn_panel(rgb_for_panels, sem_grid, prob_dyn, y26.get("dynamic_objects") or [])
+        self._log_pose_ankle_panel(rgb_for_panels, persons, pose_h3, rm.get("ankle_tag") or y26.get("ankle_tag") or {}, rm.get("imprint_state") or y26.get("imprint_state") or {})
+        self._log_optical_flow_panel(rgb_for_panels, vc4, y26.get("dynamic_objects") or [])
+
+    def _log_seg_dyn_panel(
+        self,
+        rgb_160: np.ndarray,
+        sem_grid: Any,
+        prob_dyn: Any,
+        dyn_objs: Sequence[Dict[str, Any]],
+    ) -> None:
+        """Render YOLO26n-Seg overlay + 16x12 Static/Dynamic [S/D] grid layered together."""
+        W, H = 320, 252
+        canvas = Image.new("RGB", (W, H), (9, 14, 26))
+        draw = ImageDraw.Draw(canvas)
+
+        mx, my, mw, mh = 8, 24, 304, 218
+        base = rgb_160.astype(np.float32)
+        h_in, w_in = base.shape[:2]
+        if sem_grid is not None:
+            s_arr = np.asarray(sem_grid, dtype=np.uint8)
+            sh, sw_g = s_arr.shape[:2]
+            ri = np.clip((np.arange(h_in) * sh // h_in)[:, None], 0, sh - 1)
+            ci = np.clip((np.arange(w_in) * sw_g // w_in)[None, :], 0, sw_g - 1)
+            dyn_mask = s_arr[ri, ci] > 0
+            stat_tint = np.array([16.0, 145.0, 130.0], dtype=np.float32)
+            dyn_tint = np.array([255.0, 85.0, 20.0], dtype=np.float32)
+            blended = np.where(dyn_mask[:, :, None], 0.38 * base + 0.62 * dyn_tint, 0.72 * base + 0.28 * stat_tint).astype(np.uint8)
+        else:
+            blended = rgb_160
+        canvas.paste(Image.fromarray(blended).resize((mw, mh), Image.BILINEAR), (mx, my))
+
+        n_dyn = 0
+        if prob_dyn is not None:
+            p_arr = np.asarray(prob_dyn, dtype=np.float32)
+            gh, gw = p_arr.shape[:2]
+            cw, ch = mw / float(gw), mh / float(gh)
+            for r in range(gh):
+                for c in range(gw):
+                    x0, y0 = int(mx + c * cw), int(my + r * ch)
+                    x1, y1 = int(mx + (c + 1) * cw), int(my + (r + 1) * ch)
+                    pd = float(p_arr[r, c])
+                    if pd >= 0.35:
+                        n_dyn += 1
+                        draw.rectangle([x0, y0, x1, y1], outline=(250, 204, 21), width=2)
+                        draw.text((x0 + 3, y0 + 2), "D", fill=(255, 240, 140))
+                    else:
+                        draw.rectangle([x0, y0, x1, y1], outline=(24, 52, 66), width=1)
+                        draw.text((x0 + 3, y0 + 2), "S", fill=(110, 195, 190))
+
+        draw.rectangle([mx, my, mx + mw, my + mh], outline=(45, 212, 191))
+        vel_str = ""
+        if dyn_objs:
+            d0 = dyn_objs[0]
+            vel_str = f" | v=({float(d0.get('vx', 0.0)):.2f},{float(d0.get('vy', 0.0)):.2f})m/s"
+        draw.text((8, 6), f"YOLO26n-Seg + Static/Dyn [S/D] (dyn={n_dyn}){vel_str}", fill=(251, 146, 60) if n_dyn else (45, 212, 191))
+        rr.log("windows/yolo_seg_dyn", rr.Image(np.asarray(canvas, dtype=np.uint8)), recording=self.rec)
+
+    def _log_pose_ankle_panel(
+        self,
+        rgb_160: np.ndarray,
+        persons: Sequence[Dict[str, Any]],
+        pose_h3: Dict[str, Any],
+        ankle: Dict[str, Any],
+        imp_st: Dict[str, Any],
+    ) -> None:
+        """Render dedicated YOLO26n-Pose skeleton + Person + Ankle Tag tracking panel."""
+        W, H = 320, 252
+        canvas = Image.new("RGB", (W, H), (9, 14, 26))
+        draw = ImageDraw.Draw(canvas)
+
+        mx, my, mw, mh = 8, 24, 304, 218
+        canvas.paste(Image.fromarray(rgb_160).resize((mw, mh), Image.BILINEAR), (mx, my))
+        sx, sy = mw / 160.0, mh / 120.0
+
+        for inst in persons:
+            box = inst.get("uv_box")
+            if not box or len(box) < 4:
+                continue
+            x0, y0 = int(mx + float(box[0]) * sx), int(my + float(box[1]) * sy)
+            x1, y1 = int(mx + float(box[2]) * sx), int(my + float(box[3]) * sy)
+            kind = str(inst.get("kind", "PERSON"))
+            col = (52, 211, 153) if kind == "MOTHER_CANDIDATE" else (249, 115, 22)
+            draw.rectangle([x0, y0, x1, y1], outline=col, width=2)
+            draw.text((x0 + 2, max(my + 2, y0 - 12)), f"{kind[:10]} {float(inst.get('d_m', 0.0)):.2f}m", fill=col)
+
+        if pose_h3.get("active"):
+            kpts = pose_h3.get("keypoints") or {}
+            p_col = (236, 72, 153) if pose_h3.get("is_hugging_pose") else (250, 204, 21)
+            for kA, kB in (("l_wrist", "l_elbow"), ("l_elbow", "l_shoulder"), ("l_shoulder", "r_shoulder"), ("r_shoulder", "r_elbow"), ("r_elbow", "r_wrist")):
+                if kA in kpts and kB in kpts:
+                    pA = (int(mx + float(kpts[kA][0]) * sx), int(my + float(kpts[kA][1]) * sy))
+                    pB = (int(mx + float(kpts[kB][0]) * sx), int(my + float(kpts[kB][1]) * sy))
+                    draw.line([pA, pB], fill=p_col, width=3)
+            if "nose" in kpts and "l_shoulder" in kpts and "r_shoulder" in kpts:
+                mid_x = 0.5 * (float(kpts["l_shoulder"][0]) + float(kpts["r_shoulder"][0]))
+                mid_y = 0.5 * (float(kpts["l_shoulder"][1]) + float(kpts["r_shoulder"][1]))
+                draw.line([(int(mx + float(kpts["nose"][0]) * sx), int(my + float(kpts["nose"][1]) * sy)), (int(mx + mid_x * sx), int(my + mid_y * sy))], fill=p_col, width=2)
+            for kp in kpts.values():
+                kx, ky = int(mx + float(kp[0]) * sx), int(my + float(kp[1]) * sy)
+                draw.ellipse([kx - 3, ky - 3, kx + 3, ky + 3], fill=p_col)
+            draw.text((mx + 6, my + 6), f"POSE: {pose_h3.get('pose_name', 'ACTIVE')}", fill=p_col)
+        else:
+            draw.text((mx + 6, my + 6), f"POSE: {pose_h3.get('pose_name', 'STANDBY')}", fill=(148, 163, 184))
+
+        uv_box = ankle.get("uv_box")
+        uv_cent = ankle.get("uv_centroid")
+        if ankle.get("visible") and uv_box is not None:
+            bx0, by0 = int(mx + float(uv_box[0]) * sx), int(my + float(uv_box[1]) * sy)
+            bx1, by1 = int(mx + float(uv_box[2]) * sx), int(my + float(uv_box[3]) * sy)
+            draw.rectangle([bx0, by0, bx1, by1], outline=(52, 255, 90), width=2)
+            draw.text((max(mx + 2, bx0 - 4), max(my + 16, by0 - 13)), f"ANKLE {float(ankle.get('d_m', 0.0)):.2f}m", fill=(52, 255, 90))
+        elif ankle.get("occluded") and uv_cent is not None:
+            cx_p, cy_p = int(mx + float(uv_cent[0]) * sx), int(my + float(uv_cent[1]) * sy)
+            draw.ellipse([cx_p - 10, cy_p - 10, cx_p + 10, cy_p + 10], outline=(248, 113, 113), width=2)
+            draw.text((max(mx + 4, cx_p - 34), max(my + 16, cy_p - 14)), "OCCLUDED (3D)", fill=(248, 113, 113))
+
+        draw.rectangle([mx, my, mx + mw, my + mh], outline=(192, 132, 252))
+        st_txt = str(ankle.get("status", "SEARCHING"))
+        imp_txt = str(imp_st.get("mode", "MOTHER_TAG"))[:18]
+        draw.text((8, 6), f"Pose + Ankle: {st_txt} | {imp_txt}", fill=(192, 132, 252) if ankle.get("occluded") else (52, 211, 153))
+        rr.log("windows/yolo_pose_ankle", rr.Image(np.asarray(canvas, dtype=np.uint8)), recording=self.rec)
+
+    def _log_optical_flow_panel(
+        self,
+        rgb_160: np.ndarray,
+        vc4: Sequence[Any],
+        dyn_objs: Sequence[Dict[str, Any]],
+    ) -> None:
+        """Render dedicated VC4 16x12 Optical Flow vector field screen."""
+        W, H = 320, 220
+        canvas = Image.new("RGB", (W, H), (10, 15, 29))
+        draw = ImageDraw.Draw(canvas)
+
+        mx, my, mw, mh = 8, 24, 304, 188
+        dim_rgb = np.clip(rgb_160.astype(np.float32) * 0.45, 0, 255).astype(np.uint8)
+        canvas.paste(Image.fromarray(dim_rgb).resize((mw, mh), Image.BILINEAR), (mx, my))
+        sx, sy = mw / 160.0, mh / 120.0
+
+        n_dyn_vec = 0
+        mags: List[float] = []
+        for v in vc4:
+            if isinstance(v, dict):
+                u0, v0 = float(v.get("u", 0.0)), float(v.get("v", 0.0))
+                du, dv = float(v.get("du", 0.0)), float(v.get("dv", 0.0))
+                is_dyn = int(v.get("is_dyn", 0))
+            else:
+                u0, v0, du, dv = float(v[0]), float(v[1]), float(v[2]), float(v[3])
+                is_dyn = int(v[4]) if len(v) > 4 else 0
+            mags.append(math.hypot(du, dv))
+            if is_dyn:
+                n_dyn_vec += 1
+            x0, y0 = int(mx + u0 * sx), int(my + v0 * sy)
+            x1, y1 = int(mx + (u0 + du * 2.5) * sx), int(my + (v0 + dv * 2.5) * sy)
+            col = (250, 204, 21) if is_dyn else (56, 189, 248)
+            draw.line([x0, y0, x1, y1], fill=col, width=2 if is_dyn else 1)
+            draw.ellipse([x1 - 2, y1 - 2, x1 + 2, y1 + 2], fill=col)
+
+        draw.rectangle([mx, my, mx + mw, my + mh], outline=(56, 189, 248))
+        mean_mag = (sum(mags) / len(mags)) if mags else 0.0
+        extra = f" | dyn_vec={n_dyn_vec}" if n_dyn_vec else ""
+        draw.text((8, 6), f"OPTICAL FLOW (VC4) | |v|={mean_mag:.2f}px{extra}", fill=(56, 189, 248))
+        rr.log("windows/optical_flow", rr.Image(np.asarray(canvas, dtype=np.uint8)), recording=self.rec)
 
     def _log_poses_and_trajectories(
         self,
@@ -1178,37 +1362,156 @@ class MicroduckRerunVisualizer:
             rr.log("metrics/perception/dfd_fused_mae_cm", rr.Scalars([float(dfd.get("dfd_fused_mae_cm", 0.0))]), recording=rec)
             rr.log("metrics/perception/gtsam_icp_ms", rr.Scalars([float(gstep.get("last_icp_ms", 0.0))]), recording=rec)
 
-            # Markdown telemetry & control status update
-            meta = summary_meta or {}
-            s1_r = float(meta.get("ate_base_rmse_m", meta.get("stage1_ate_rmse_m", s1_ate)))
-            s2_r = float(meta.get("ate_gp_rmse_m", meta.get("stage2_ate_rmse_m", s2_ate)))
-            s3_r = float(meta.get("ate_gtsam_rmse_m", meta.get("stage3_ate_rmse_m", s3_ate)))
-            pure_ate_f = float(pure_ate_raw) if pure_ate_raw is not None else s3_ate
-            pure_r = float(meta.get("pure_icp_ate_rmse_m", pure_ate_f))
-            imp_st = rm.get("imprint_state") or y26.get("imprint_state") or {}
-            col_st = rm.get("collision_state") or y26.get("collision_state") or {}
-            pose_st = y26.get("pose_head3") or {}
-            persons_n = len(y26.get("person_instances") or [])
-            sc_cnts = rm.get("surfel_counts") or {}
-            md = (
-                f"### Microduck Real-Time 2DGS + GTSAM Telemetry (KF {kf_idx} | t={t_s:.2f}s)\n\n"
-                f"| Stage | Instant ATE | Session RMSE | Map Representation |\n"
-                f"|---|---|---|---|\n"
-                f"| Stage 1 (VIO Base) | `{s1_ate:.4f} m` | `{s1_r:.4f} m` | Sparse VIO |\n"
-                f"| Stage 2 (DM-VIO + GP) | `{s2_ate:.4f} m` | `{s2_r:.4f} m` | Semi-dense Photometric + GP |\n"
-                f"| Stage 3 (+GTSAM 2DGS-ICP) | **`{s3_ate:.4f} m`** | **`{s3_r:.4f} m`** | {len(surfels)} Splats (0 Tris) |\n"
-                f"| Pure 2DGS-ICP Zero-VI | `{pure_ate_f:.4f} m` | `{pure_r:.4f} m` | ICP Front-End |\n\n"
-                f"- **Head 1 (Depth + DfD):** `{dfd.get('doubt_reason', 'CONFIDENT')}` | LUT `{dfd.get('lut_mae_cm', 0.0):.2f} cm` -> Fused `{dfd.get('dfd_fused_mae_cm', 0.0):.2f} cm`\n"
-                f"- **Head 2 (Seg + Ankle):** `{persons_n}` person(s) | Ankle=`{rm.get('ankle_tag', {}).get('status', 'N/A')}`\n"
-                f"- **Head 3 (Pose + Imprint):** `{pose_st.get('pose_name', 'INACTIVE')}` | Imprint=`{imp_st.get('mode', 'N/A')}` ({imp_st.get('last_event', '')})\n"
-                f"- **Step 1 Bump / Map3:** `{col_st.get('status', 'CLEAR')}` | Map3 unresolved=`{rm.get('n_obstacle_map3_cells', 0)}` | Dyn 2.5D=`{rm.get('n_dynamic_cells_25d', 0)}`\n"
-                f"- **Map 1 & D* Lite:** `flat={sc_cnts.get('flat', 0)}, curb={sc_cnts.get('curb', 0)}, overhang={sc_cnts.get('overhang', 0)}` | `{rm.get('plan_ms', 0.0):.2f} ms` | Loops=`{gstep.get('n_loop_closures', len(kf_dict.get('loop_closure_links') or []))}`"
-            )
-            rr.log("telemetry/summary", rr.TextDocument(md, media_type="text/markdown"), recording=rec)
-            self.update_controls_panel(
-                teleop_state,
-                status_line=f"KF {kf_idx} | Surfels={len(surfels)} (0 tris) | S2={s2_ate:.4f}m | S3={s3_ate:.4f}m",
-            )
+            self._log_dfd_panel(y26)
+
+    @staticmethod
+    def _turbo_color(t: float) -> Tuple[int, int, int]:
+        stops = (
+            (0.00, (48, 18, 59)),
+            (0.20, (70, 107, 227)),
+            (0.40, (40, 188, 235)),
+            (0.60, (162, 252, 60)),
+            (0.80, (251, 126, 33)),
+            (1.00, (122, 4, 3)),
+        )
+        t = max(0.0, min(1.0, float(t)))
+        for i in range(len(stops) - 1):
+            t0, c0 = stops[i]
+            t1, c1 = stops[i + 1]
+            if t <= t1:
+                a = (t - t0) / max(1e-6, t1 - t0)
+                return (
+                    int(round(c0[0] + a * (c1[0] - c0[0]))),
+                    int(round(c0[1] + a * (c1[1] - c0[1]))),
+                    int(round(c0[2] + a * (c1[2] - c0[2]))),
+                )
+        return (122, 4, 3)
+
+    def _log_dfd_panel(self, y26: Dict[str, Any]) -> None:
+        """Render the 2-Step Thin-Lens Depth-from-Defocus inspection panel into `windows/dfd_win`."""
+        W, H = 720, 220
+        img = Image.new("RGB", (W, H), (10, 15, 29))
+        draw = ImageDraw.Draw(img)
+
+        dfd = y26.get("dfd_state") or {}
+        verdict = str(dfd.get("verdict") or "STANDBY")
+        doubt = str(dfd.get("doubt_reason") or "CONFIDENT")
+        lut_mae = float(dfd.get("lut_mae_cm", 0.0))
+        raw_mae = float(dfd.get("dfd_raw_mae_cm", 0.0))
+        fused_mae = float(dfd.get("dfd_fused_mae_cm", 0.0))
+        gain_cm = float(dfd.get("net_gain_cm", lut_mae - fused_mae))
+        coc_n = float(dfd.get("mean_coc_near_px", 0.0))
+        coc_f = float(dfd.get("mean_coc_far_px", 0.0))
+        d_mean = float(dfd.get("mean_dfd_depth_m", 0.0))
+        n_near = int(dfd.get("n_near_cells", 0))
+        n_helped = int(dfd.get("n_helped_cells", 0))
+        n_hurt = int(dfd.get("n_hurt_cells", 0))
+        n_gated = int(dfd.get("n_gated_out_cells", 0))
+
+        hdr_col = (52, 211, 153) if gain_cm >= 0.0 else (245, 158, 11)
+        draw.rectangle([0, 0, W, 24], fill=(17, 28, 51))
+        draw.text((8, 6), f"2-STEP THIN-LENS DfD | {verdict[:22]} | Trigger: {doubt[:48]}", fill=hdr_col)
+
+        # Wide Row: 4 side-by-side visual thumbnails + Quantitative MAE Scorecard on right
+        bw, bh, by = 114, 96, 32
+        boxes = [(8, by, bw, bh), (130, by, bw, bh), (252, by, bw, bh), (374, by, bw, bh)]
+        near_arr = dfd.get("frame_near_rgb")
+        if near_arr is None and dfd.get("img_near_b64"):
+            near_arr = _decode_b64_rgb(str(dfd.get("img_near_b64")))
+        far_arr = dfd.get("frame_far_rgb")
+        if far_arr is None and dfd.get("img_far_b64"):
+            far_arr = _decode_b64_rgb(str(dfd.get("img_far_b64")))
+
+        for arr, (bx, y0, w0, h0), title_txt in (
+            (near_arr, boxes[0], f"Near (CoC={coc_n:.2f}px)"),
+            (far_arr, boxes[1], f"Far (CoC={coc_f:.2f}px)"),
+        ):
+            if arr is not None:
+                thumb = Image.fromarray(np.asarray(arr, dtype=np.uint8)).resize((w0, h0), Image.BILINEAR)
+                img.paste(thumb, (bx, y0))
+            else:
+                draw.rectangle([bx, y0, bx + w0, y0 + h0], fill=(20, 29, 49))
+            draw.rectangle([bx, y0, bx + w0, y0 + h0], outline=(56, 189, 248), width=1)
+            draw.text((bx, y0 + h0 + 4), title_txt, fill=(203, 213, 225))
+
+        d_grid = dfd.get("dfd_depth_grid_m")
+        v_grid = dfd.get("dfd_valid_grid")
+        bx, y0, w0, h0 = boxes[2]
+        if d_grid:
+            d_arr = np.asarray(d_grid, dtype=np.float32)
+            v_arr = np.asarray(v_grid, dtype=np.uint8) if v_grid is not None else np.ones_like(d_arr, dtype=np.uint8)
+            gh, gw = d_arr.shape[:2]
+            hm = np.zeros((gh, gw, 3), dtype=np.uint8)
+            for r in range(gh):
+                for c in range(gw):
+                    tc = (float(d_arr[r, c]) - 0.15) / 1.35
+                    rc, gc, bc = self._turbo_color(tc)
+                    if int(v_arr[r, c]) == 0:
+                        hm[r, c] = (rc // 5 + 8, gc // 5 + 10, bc // 5 + 16)
+                    else:
+                        hm[r, c] = (rc, gc, bc)
+            img.paste(Image.fromarray(hm).resize((w0, h0), Image.NEAREST), (bx, y0))
+        else:
+            draw.rectangle([bx, y0, bx + w0, y0 + h0], fill=(20, 29, 49))
+        draw.rectangle([bx, y0, bx + w0, y0 + h0], outline=(52, 211, 153), width=1)
+        draw.text((bx, y0 + h0 + 4), f"DfD 12x16 ({d_mean:.2f}m)", fill=(203, 213, 225))
+
+        bx, y0, w0, h0 = boxes[3]
+        de_grid = dfd.get("delta_err_cm_grid")
+        if de_grid:
+            de_arr = np.asarray(de_grid, dtype=np.float32)
+            v_arr = np.asarray(v_grid, dtype=np.uint8) if v_grid is not None else np.ones_like(de_arr, dtype=np.uint8)
+            gh, gw = de_arr.shape[:2]
+            gm = np.zeros((gh, gw, 3), dtype=np.uint8)
+            for r in range(gh):
+                for c in range(gw):
+                    if int(v_arr[r, c]) == 0:
+                        gm[r, c] = (18, 24, 38)
+                    else:
+                        dv = float(de_arr[r, c])
+                        if dv >= 0.0:
+                            s = min(1.0, dv / 12.0)
+                            gm[r, c] = (20, int(90 + 150 * s), int(80 + 60 * s))
+                        else:
+                            s = min(1.0, (-dv) / 12.0)
+                            gm[r, c] = (int(120 + 125 * s), 35, 45)
+            img.paste(Image.fromarray(gm).resize((w0, h0), Image.NEAREST), (bx, y0))
+        else:
+            draw.rectangle([bx, y0, bx + w0, y0 + h0], fill=(20, 29, 49))
+        draw.rectangle([bx, y0, bx + w0, y0 + h0], outline=(71, 85, 105), width=1)
+        draw.text((bx, y0 + h0 + 4), "Gain (G=Help R=Hurt)", fill=(148, 163, 184))
+
+        # Bottom summary strip under the 4 images
+        draw.rectangle([8, 152, 488, 212], fill=(15, 23, 42), outline=(51, 65, 85))
+        draw.text((18, 162), f"Near/Far Thin-Lens Step: d_near=0.35m, d_far=1.10m | Near Cells={n_near}", fill=(148, 163, 184))
+        gain_sign = "+" if gain_cm >= 0.0 else ""
+        draw.text(
+            (18, 184),
+            f"Net Fusion Gain: {gain_sign}{gain_cm:.2f} cm   |   Helped: {n_helped}   Hurt: {n_hurt}   Gated Out: {n_gated}",
+            fill=(74, 222, 128) if gain_cm >= 0.0 else (251, 146, 60),
+        )
+
+        # Right column: Quantitative MAE Comparison Bars
+        sx, sy, sw, sh = 498, 32, 214, 180
+        draw.rectangle([sx, sy, sx + sw, sy + sh], fill=(15, 23, 42), outline=(51, 65, 85))
+        draw.text((sx + 10, sy + 8), "DfD vs LUT Depth MAE", fill=(226, 232, 240))
+        draw.text((sx + 10, sy + 24), "(Lower MAE = Better)", fill=(148, 163, 184))
+        max_mae = max(12.0, lut_mae, raw_mae, fused_mae)
+        bars = [
+            ("LUT Base", lut_mae, (245, 158, 11)),
+            ("Raw DfD", raw_mae, (56, 189, 248)),
+            ("Fused DfD", fused_mae, (52, 211, 153)),
+        ]
+        for bi, (lbl, val, col) in enumerate(bars):
+            by_i = sy + 48 + bi * 40
+            draw.text((sx + 10, by_i), f"{lbl:<10} {val:5.2f} cm", fill=(203, 213, 225))
+            bar_x = sx + 10
+            bar_max_w = sw - 20
+            fill_w = max(2, int(round(bar_max_w * min(1.0, max(0.0, val) / max_mae))))
+            draw.rectangle([bar_x, by_i + 15, bar_x + bar_max_w, by_i + 27], fill=(24, 34, 54))
+            draw.rectangle([bar_x, by_i + 15, bar_x + fill_w, by_i + 27], fill=col)
+
+        rr.log("windows/dfd_win", rr.Image(np.asarray(img, dtype=np.uint8)), recording=self.rec)
 
 
 class NativeMicroduckControlDeck:

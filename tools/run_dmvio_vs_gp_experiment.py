@@ -1980,2869 +1980,298 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>DM-VIO Pangolin & GTSAM GP-SE(3) Visual Benchmark Inspector</title>
-  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <title>Microduck Command Deck (Inferences in Rerun Desktop)</title>
   <style>
     * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background-color: var(--background, #090e1a);
-      color: var(--foreground, #e2e8f0);
-      line-height: 1.45;
-    }
-    .wrap { max-width: 1320px; margin: 0 auto; padding: 16px; }
-    .card {
-      background-color: var(--card, #111c33);
-      border: 1px solid var(--border, #263554);
-      border-radius: 12px;
-      padding: 14px;
-      margin-bottom: 14px;
-      box-shadow: 0 4px 16px rgba(0,0,0,0.28);
-    }
-    .grid-3 { display: grid; grid-template-columns: 1.1fr 1.25fr 1.15fr; gap: 12px; }
-    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-    @media (max-width: 1024px) { .grid-3, .grid-2 { grid-template-columns: 1fr; } }
-    .btn {
-      padding: 7px 12px;
-      border-radius: 8px;
-      border: 1px solid #334155;
-      background: #1e293b;
-      color: #e2e8f0;
-      font-size: 12px;
-      font-weight: 600;
-      cursor: pointer;
-    }
+    body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: #090e1a; color: #e2e8f0; line-height: 1.4; }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 14px; }
+    .card { background: #111c33; border: 1px solid #263554; border-radius: 10px; padding: 12px 14px; margin-bottom: 12px; }
+    .row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .btn { padding: 6px 11px; border-radius: 7px; border: 1px solid #334155; background: #1e293b; color: #e2e8f0; font-size: 12px; font-weight: 600; cursor: pointer; }
+    .btn:hover { border-color: #38bdf8; }
     .btn.active { background: #0284c7; border-color: #38bdf8; color: #fff; }
-    .badge {
-      display: inline-block;
-      padding: 2px 8px;
-      border-radius: 999px;
-      font-size: 11.5px;
-      font-weight: 600;
-      background: rgba(56, 189, 248, 0.15);
-      color: #38bdf8;
-      border: 1px solid rgba(56, 189, 248, 0.35);
-    }
-    canvas {
-      width: 100%;
-      height: auto;
-      border-radius: 8px;
-      border: 1px solid #263554;
-      background: #060a14;
-      display: block;
-    }
-    input[type="range"] { accent-color: #38bdf8; cursor: pointer; }
-    .keycap {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      min-width: 34px;
-      height: 30px;
-      padding: 0 8px;
-      border-radius: 6px;
-      border: 1px solid #475569;
-      background: #0f172a;
-      color: #e2e8f0;
-      font-family: monospace;
-      font-size: 12px;
-      font-weight: 700;
-      cursor: pointer;
-      user-select: none;
-      box-shadow: 0 2px 0 #334155;
-      transition: all 0.08s;
-    }
-    .keycap.pressed {
-      background: #0284c7;
-      border-color: #38bdf8;
-      color: #fff;
-      transform: translateY(1px);
-      box-shadow: 0 0 10px rgba(56, 189, 248, 0.6);
-    }
+    .keycap { display: inline-flex; align-items: center; justify-content: center; min-width: 34px; height: 30px; padding: 0 9px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #e2e8f0; font-family: monospace; font-size: 12px; font-weight: 700; cursor: pointer; user-select: none; }
+    .keycap.pressed { background: #0284c7; border-color: #38bdf8; color: #fff; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; background: rgba(56,189,248,0.14); color: #38bdf8; border: 1px solid rgba(56,189,248,0.35); font-family: monospace; }
+    input[type="number"], select { background: #0f172a; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px; padding: 4px 7px; font-size: 12px; width: 70px; }
+    select { width: 190px; }
+    h2 { font-size: 13px; margin: 0 0 8px 0; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.04em; }
   </style>
 </head>
 <body>
   <div class="wrap">
-    <!-- Top Header & Playback Scrubber -->
     <div class="card">
-      <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px;">
+      <div class="row" style="justify-content:space-between;">
         <div>
-          <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:4px;">
-            <span class="badge" style="color:#f59e0b; border-color:rgba(245,158,11,0.45); background:rgba(245,158,11,0.14);">✨ MuJoCo 4.0.0 Filament PBR Engine (`mjrf` + Studio)</span>
-            <span class="badge">Real MuJoCo `head_camera` 320×240→160×120</span>
-            <span class="badge" style="color:#4ade80; border-color:rgba(74,222,128,0.4);" id="hdr-ate-badge">ATE Improvement: -78%</span>
-          </div>
-          <h1 style="font-size:19px; font-weight:700; margin:0;">
-            🔬 TUM `DM-VIO` Pangolin Viewer + `GTSAM WNOA GP-SE(3)` Side-by-Side Inspector (MuJoCo 4.0.0 PBR)
-          </h1>
-        </div>
-        <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
-          <button class="btn active" id="btn-live" onclick="toggleLive()" style="border-color:#f43f5e; background:#be123c;">🔴 Live MuJoCo Follow</button>
-          <button class="btn" id="mode-btn-base" onclick="setMode('base')">🔴 1. Baseline DM-VIO Only</button>
-          <button class="btn" id="mode-btn-gp" onclick="setMode('gp')">🟢 2. DM-VIO + GP-SE(3)</button>
-          <button class="btn active" id="mode-btn-both" onclick="setMode('both')">⚖️ 3. Side-by-Side Overlay</button>
-          <button class="btn active" id="btn-play" onclick="togglePlay()">⏸ Pause</button>
-        </div>
-      </div>
-
-      <!-- WASD + Head-Cam Live Teleop Controller Bar -->
-      <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; margin-top:10px; padding:9px 12px; background:rgba(15,23,42,0.9); border:1px solid rgba(56,189,248,0.35); border-radius:8px;">
-        <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px;">
-          <span style="font-size:12.5px; font-weight:700; color:#fbbf24; margin-right:4px;">🎮 Hold-to-Drive WASD:</span>
-          <div class="keycap" id="key-w" onpointerdown="holdKey('w',true)" onpointerup="holdKey('w',false)" onpointerleave="holdKey('w',false)" title="Hold W: Run Forward (+0.29 m/s, release to stop)">W ▲</div>
-          <div class="keycap" id="key-s" onpointerdown="holdKey('s',true)" onpointerup="holdKey('s',false)" onpointerleave="holdKey('s',false)" title="Hold S: Walk Backward (-0.22 m/s, release to stop)">S ▼</div>
-          <div class="keycap" id="key-a" onpointerdown="holdKey('a',true)" onpointerup="holdKey('a',false)" onpointerleave="holdKey('a',false)" title="Hold A: Zero-Radius Turn-in-Place Left (+1.35 rad/s around body center; hold W+A for arc turn)">A ↺ (Spin)</div>
-          <div class="keycap" id="key-d" onpointerdown="holdKey('d',true)" onpointerup="holdKey('d',false)" onpointerleave="holdKey('d',false)" title="Hold D: Zero-Radius Turn-in-Place Right (-1.35 rad/s around body center; hold W+D for arc turn)">D ↻ (Spin)</div>
-          <div class="keycap" id="key-q" onpointerdown="holdKey('q',true)" onpointerup="holdKey('q',false)" onpointerleave="holdKey('q',false)" title="Hold Q: Strafe Left (+0.24 m/s, release to stop)">Q ⬅</div>
-          <div class="keycap" id="key-e" onpointerdown="holdKey('e',true)" onpointerup="holdKey('e',false)" onpointerleave="holdKey('e',false)" title="Hold E: Strafe Right (-0.24 m/s, release to stop)">E ➡</div>
-          <div class="keycap" id="key-space" onclick="stopDuckNow()" title="Space: Emergency Stop / Cancel Autonomous Goal">SPACE (Stop)</div>
-          <span style="margin-left:8px; font-size:12px; color:#94a3b8;">Head Cam (VOR Stabilized):</span>
-          <div class="keycap" id="key-j" onpointerdown="holdKey('j',true)" onpointerup="holdKey('j',false)" onpointerleave="holdKey('j',false)" title="Hold J or Left Arrow: Pan Head Left">J ◀</div>
-          <div class="keycap" id="key-l" onpointerdown="holdKey('l',true)" onpointerup="holdKey('l',false)" onpointerleave="holdKey('l',false)" title="Hold L or Right Arrow: Pan Head Right">L ▶</div>
-        </div>
-        <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px;">
-          <button class="btn" id="btn-follow-ankle" onclick="toggleFollowAnkle()" style="border-color:#22d3ee;" title="Track Human Ankle Tag in 2.5D/3D (Sprints in Anxious Mode to Last-Seen 3D Pos if Occluded!)">🦿 Follow Ankle Tag: OFF</button>
-          <button class="btn" onclick="moveAnkleTarget(0.74, -0.78, false)" title="Place Human Ankle Tag in Clear Line-of-Sight at (0.74, -0.78)">👁️ Ankle Visible</button>
-          <button class="btn" onclick="moveAnkleTarget(0.78, -0.51, false)" style="border-color:#f97316;" title="Move Human Ankle Behind Bollard (0.52, -0.58) to Trigger 3D Occlusion + Anxious Sprint!">🙈 Occlude Ankle (Anxious!)</button>
-          <button class="btn" id="btn-ankle-walk" onclick="toggleAnkleAutoWalk()" title="Auto-Stroll Human Ankle Across Visible & Occluded Zones">🚶 Auto-Stroll Ankle: OFF</button>
-          <button class="btn" id="btn-wp-goal" onclick="setWaypoint(0.85, -0.70, 'Goal')" title="Closed-Loop Run to (0.85, -0.70) using ONLY GP-SE(3) Pose">🎯 Go to (0.85, -0.70)</button>
-          <button class="btn" id="btn-wp-left" onclick="setWaypoint(0.82, -0.42, 'Steps')" title="Closed-Loop Climb Across Small Steps Terrace to (0.82, -0.42)">🪜 Steps (0.82, -0.42)</button>
-          <button class="btn" id="btn-wp-home" onclick="setWaypoint(0.0, -0.70, 'Home')" title="Closed-Loop Return Home (0.0, -0.70) using ONLY GP-SE(3) Pose">🏠 Home (0.0, -0.70)</button>
-          <button class="btn" id="btn-patrol" onclick="togglePatrolMode()">🧭 Auto-Patrol: OFF</button>
-          <button class="btn active" id="btn-headscan" onclick="toggleHeadScan()">👀 Auto Head Sweep: ON</button>
-          <span style="font-family:monospace; font-size:11.5px; color:#4ade80;" id="lbl-teleop-cmd">vx=0.00 vy=0.00 wz=0.00</span>
-        </div>
-      </div>
-
-      <!-- Phase 2 Party-Trick (Whistle 'look up' / 'cut it out'), 2-Step DfD & Map 3 Body Collision Reflex Bar -->
-      <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-top:8px; padding:8px 12px; background:rgba(30,27,75,0.65); border:1px solid rgba(192,132,252,0.45); border-radius:8px;">
-        <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px;">
-          <span style="font-size:12px; font-weight:700; color:#e879f9;">🎙️ Whistle Party Trick &amp; Map 3 Reflex:</span>
-          <button class="btn" id="btn-trigger-dfd" onclick="triggerPartyCommand('trigger_dfd')" style="border-color:#38bdf8; color:#7dd3fc;" title="Step 2 (Key V): Manually Trigger 2-Step Thin-Lens Focus/Defocus Depth Estimation Sweep (d_near=0.35m, d_far=1.10m) across the entire 16x12 visual space!">🔍 2-Step Lens Focus DfD (Key V)</button>
-          <button class="btn" id="btn-bump-map3" onclick="triggerPartyCommand('bump_map3')" style="border-color:#d946ef; color:#f5d0fe;" title="Step 1 (Key B): Simulate Blind-Spot Body Collision -> Record in Map 3 (Obstacle Map) -> Back Off (-0.18 m/s), Look Down w/ 2-Step DfD, & Assign to Map 1 (Static) or Map 2 (Dynamic)">💥 Bump Body → Map 3 (Key B)</button>
-          <button class="btn" onclick="triggerPartyCommand('look_up_hug')" style="border-color:#4ade80; color:#bbf7d0;" title="Step 4 (Key U): Say 'look up' w/ Hugging (Arms-Crossed) Key Pose -> yolo26n-pose triggers yolo26n-seg Imprint & 2.5D Follow!">🤗 Whistle: &quot;look up&quot; + Hug Pose → Imprint (Key U)</button>
-          <button class="btn" onclick="triggerPartyCommand('look_up_no_pose')" style="border-color:#fbbf24; color:#fef08a;" title="Step 4 (Key I): Say 'look up' w/ NO Key Pose -> yolo26n-pose sees no hug -> Microduck tilts head CONFUSED & refuses to imprint!">🤔 Whistle: &quot;look up&quot; (No Pose → Confused, Key I)</button>
-          <button class="btn" onclick="triggerPartyCommand('cut_it_out')" style="border-color:#38bdf8; color:#bae6fd;" title="Step 6 (Key C): Say 'cut it out' -> Break Hugger Imprint, Scan w/ yolo26n-seg for Original Mother + Ankle Tag, Return & Reset!">🛑 Whistle: &quot;cut it out&quot; → Return to Mother (Key C)</button>
-        </div>
-        <span class="badge" style="color:#f0abfc; border-color:rgba(240,171,252,0.45); font-family:monospace;" id="lbl-party-trick-status">Mode: FOLLOWING_MOTHER_TAG | Mother Bound: True | Map3: CLEAR</span>
-      </div>
-
-      <!-- MuJoCo 4.0.0 Filament PBR Camera & Studio Scene Features Bar -->
-      <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-top:8px; padding:7px 12px; background:rgba(15,23,42,0.85); border:1px solid rgba(245,158,11,0.38); border-radius:8px;">
-        <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px;">
-          <span style="font-size:12px; font-weight:700; color:#fbbf24;">🎨 MuJoCo 4.0.0 Filament PBR Camera (`mjrf`):</span>
-          <button class="btn active" id="btn-fil-shadows" onclick="toggleFilamentOpt('shadows')" title="Toggle 4096x4096 Multi-Light Soft Shadows in Filament PBR head_camera">☀️ Soft Shadows: ON</button>
-          <button class="btn active" id="btn-fil-reflect" onclick="toggleFilamentOpt('reflections')" title="Toggle PBR Planar Floor & Anodized Metal Reflections in Filament head_camera">🪞 PBR Reflections: ON</button>
-          <button class="btn active" id="btn-fil-postfx" onclick="toggleFilamentOpt('post_processing')" title="Toggle Filament ACES Filmic Tone-Mapping, Dithering & Anti-Aliasing">🎬 ACES Post-FX: ON</button>
-          <button class="btn active" id="btn-fil-haze" onclick="toggleFilamentOpt('haze')" title="Toggle Filament Atmospheric Depth Haze & Studio Skybox Gradient">🌫️ Haze &amp; Skybox: ON</button>
-        </div>
-        <span class="badge" style="color:#fcd34d; border-color:rgba(251,191,36,0.4); font-family:monospace;" id="lbl-filament-status">GPU: Filament FEngine OpenGL | PBR Metallic-Roughness + Reversed-Z Depth</span>
-      </div>
-
-      <!-- Keyframe Timeline Scrubber -->
-      <div style="display:flex; align-items:center; gap:12px; margin-top:10px; padding:8px 12px; background:rgba(15,23,42,0.7); border-radius:8px;">
-        <span style="font-size:12px; font-weight:700; color:#38bdf8; min-width:115px;" id="lbl-kf-time">KF 0 / 23 (0.00s)</span>
-        <input type="range" id="rng-kf" min="0" max="23" step="1" value="0" style="flex:1;" oninput="onScrubKf(this.value)" />
-        <span style="font-size:12px; font-family:monospace; color:#cbd5e1;" id="lbl-kf-telemetry">Head Yaw: 0.0° | Scale s: 1.000</span>
-      </div>
-    </div>
-
-    <!-- Top Row: 1. Real MuJoCo Camera + 64 Patches | 2. Pangolin 3D + 4-Color Map Legend | 3. Interactive D* Lite & 3-Map Top-Down Grid -->
-    <div class="grid-3">
-      <!-- PANEL 1: REAL MUJOCO 160x120 HEAD CAMERA + DM-VIO 64 PATCHES -->
-      <div class="card">
-        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-          <h2 style="font-size:14px; font-weight:700; margin:0;">
-            📷 Real MuJoCo `head_camera` (`320×240`→`160×120`) + 64 Patches
-          </h2>
-          <span class="badge" id="cam-reproj-badge">Reproj Err: 0.13 px</span>
-        </div>
-        <p style="font-size:11.5px; opacity:0.85; margin:0 0 6px 0;">
-          Live camera view with <b>YOLO26 3-Head overlays</b> (`Person Seg`, `17-Kpt Pose`, `2-Step DfD`, `Ankle Tag`, &amp; `D* Lite` path). Click any patch to inspect!
-        </p>
-        <canvas id="cv-cam" width="380" height="312" style="cursor:pointer;"></canvas>
-        <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:6px; margin-top:8px; font-size:11.5px;">
-          <label style="cursor:pointer;">
-            <input type="checkbox" id="chk-show-rs-img" checked onchange="renderAll()" />
-            Raw RS Shear
-          </label>
-          <label style="cursor:pointer; color:#38bdf8;">
-            <input type="checkbox" id="chk-show-yolo26" checked onchange="renderAll()" />
-            <b>YOLO26 3-Head + D* Path</b>
-          </label>
-          <span style="font-family:monospace; color:#fbbf24;" id="lbl-selected-patch">Patch #18</span>
-        </div>
-      </div>
-
-      <!-- PANEL 2: TUM DM-VIO PANGOLIN 3D + 80x80 (3.0 cm) RING MAP WITH EXPLICIT 4-COLOR LEGEND -->
-      <div class="card" style="border-color:rgba(56,189,248,0.5);">
-        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px; gap:6px; flex-wrap:wrap;">
-          <h2 style="font-size:14px; font-weight:700; margin:0;">
-            🌐 4 Layers of the Map
-          </h2>
-          <div style="display:flex; align-items:center; gap:4px;">
-            <span class="badge" style="color:#38bdf8;" id="lbl-ring-badge">L-Drag:Orbit | R-Drag:Pan | Wheel:Zoom</span>
-            <button class="btn" onclick="zoomPangolin(1.25)" style="padding:2px 6px; font-size:11px;" title="Zoom In (Mouse Wheel Up)">➕</button>
-            <button class="btn" onclick="zoomPangolin(0.80)" style="padding:2px 6px; font-size:11px;" title="Zoom Out (Mouse Wheel Down)">➖</button>
-            <button class="btn" onclick="resetPangolinView()" style="padding:2px 6px; font-size:11px;" title="Reset 3D Orbit, Pan, and Zoom">🎯 Reset View</button>
+          <h1 style="font-size:17px; margin:0;">Microduck Command Deck</h1>
+          <div style="font-size:12px; color:#94a3b8; margin-top:2px;">
+            Inference visualizations run exclusively in <b>Rerun Desktop</b> (4 Layers of the Map, YOLO26 Depth/Seg/Pose, 2DGS Splats, D* Lite, GTSAM Graph, Telemetry).
           </div>
         </div>
-        <!-- EXPLICIT 4-COLOR LEGEND FOR THE 3 MAPS + 3D GOAL -->
-        <div style="display:grid; grid-template-columns:1fr 1fr; gap:4px 8px; padding:6px 8px; margin-bottom:6px; background:rgba(15,23,42,0.92); border:1px solid #334155; border-radius:6px; font-size:11px;">
-          <div style="display:flex; align-items:center; gap:6px;">
-            <span style="display:inline-block; width:12px; height:12px; border-radius:3px; background:#38bdf8; border:1px solid #bae6fd; flex-shrink:0;"></span>
-            <span><b style="color:#38bdf8;">1. Static Map (Map 1):</b> `hbb1` Ray-Splat 2DGS (3σ, 0 Tris)</span>
-          </div>
-          <div style="display:flex; align-items:center; gap:6px;">
-            <span style="display:inline-block; width:12px; height:12px; border-radius:3px; background:#f97316; border:1px solid #fed7aa; flex-shrink:0;"></span>
-            <span><b style="color:#fb923c;">2. Dynamic Map (Map 2):</b> Moving Humans &amp; Velocity Cone</span>
-          </div>
-          <div style="display:flex; align-items:center; gap:6px;">
-            <span style="display:inline-block; width:12px; height:12px; border-radius:3px; background:#d946ef; border:1px solid #f5d0fe; flex-shrink:0;"></span>
-            <span><b style="color:#e879f9;">3. Obstacle Map (Map 3):</b> Unresolved Body Bump (Inspecting)</span>
-          </div>
-          <div style="display:flex; align-items:center; gap:6px;">
-            <span style="display:inline-block; width:12px; height:12px; border-radius:50%; background:#22c55e; border:1.5px solid #ffffff; flex-shrink:0;"></span>
-            <span><b style="color:#4ade80;">4. 3D Goal &amp; Path:</b> Active 3D Target + `D* Lite` Path</span>
-          </div>
-        </div>
-        <canvas id="cv-pangolin" width="440" height="275" style="cursor:grab;"></canvas>
-        <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:6px; margin-top:6px; font-size:11.5px;">
-          <span style="color:#94a3b8; display:flex; flex-wrap:wrap; align-items:center; gap:8px;">
-            <span>Trajectories:</span>
-            <label style="cursor:pointer; color:#f8fafc;"><input type="checkbox" id="chk-traj-gt" checked onchange="renderAll()" /> <b>White=GT</b></label>
-            <label style="cursor:pointer; color:#f87171;"><input type="checkbox" id="chk-traj-base" checked onchange="renderAll()" /> <b>Red=DM-VIO</b></label>
-            <label style="cursor:pointer; color:#4ade80;"><input type="checkbox" id="chk-traj-gp" checked onchange="renderAll()" /> <b>Green=GP-SE(3)</b></label>
-            <label style="cursor:pointer; color:#38bdf8;"><input type="checkbox" id="chk-traj-gtsam" checked onchange="renderAll()" /> <b>Cyan=GTSAM+2DGS-ICP</b></label>
-            <label style="cursor:pointer; color:#facc15;"><input type="checkbox" id="chk-traj-loop" checked onchange="renderAll()" /> <b>Gold=Loop</b></label>
-          </span>
-          <div style="display:flex; align-items:center; gap:8px;">
-            <select id="sel-2dgs-mode" onchange="renderAll()" style="background:#0f172a; color:#38bdf8; border:1px solid #334155; border-radius:4px; padding:2px 6px; font-size:11px; font-weight:600;">
-              <option value="0">🎨 2DGS Radiance (RGB)</option>
-              <option value="1">🧭 2DGS Normals (hbb1)</option>
-              <option value="2">📏 2DGS Surfels Depth</option>
-              <option value="3">⭕ 2DGS 1σ/2σ Disks</option>
-            </select>
-            <label style="cursor:pointer; color:#cbd5e1;" title="Toggle between pure 4-color Map Legend coloring (Cyan=Static Map 1) vs Step 3 Camera-Sampled 2DGS Splat RGB Color">
-              <input type="checkbox" id="chk-pangolin-rgb-tex" checked onchange="renderAll()" />
-              <b>Show 2DGS Splat RGB Color</b>
-            </label>
-          </div>
-        </div>
-      </div>
-
-      <!-- PANEL 3: DEDICATED INTERACTIVE D* LITE & TRIPLE-MAP (MAP 1 + MAP 2 + MAP 3 + 3D GOAL) TOP-DOWN PLANNER -->
-      <div class="card" style="border-color:rgba(34,197,94,0.5);">
-        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
-          <h2 style="font-size:14px; font-weight:700; margin:0; color:#4ade80;">
-            🧭 Interactive `D* Lite` Planner &amp; 3-Map Grid (`80×80` @ `3.0 cm`)
-          </h2>
-          <span class="badge" style="color:#4ade80; border-color:rgba(74,222,128,0.4);" id="dstar-plan-badge">D* Lite: 12.4 ms | w=0.16m</span>
-        </div>
-        <p style="font-size:11.5px; opacity:0.85; margin:0 0 6px 0;">
-          <b>Click anywhere on the grid to set a live 2.5D goal!</b> Shows <b style="color:#38bdf8;">Map 1 + C-Space Width Halo (16cm)</b>, <b style="color:#fb923c;">Map 2 Dynamic</b>, <b style="color:#e879f9;">Map 3 Bump</b>, &amp; <b style="color:#4ade80;">3D Goal + D* Path</b>.
-        </p>
-        <canvas id="cv-dstar-map" width="400" height="312" style="cursor:crosshair;"></canvas>
-        <div style="display:flex; justify-content:space-between; align-items:center; margin-top:6px; font-size:11px; font-family:monospace; color:#cbd5e1;" id="lbl-dstar-telemetry">
-          <span>Start:(0.00,0.00) → Goal:(0.85,0.00)</span>
-          <span style="color:#fde047;">Expansions: 42 | C-Space Cells: 28</span>
+        <div class="row">
+          <button class="btn" id="btn-play" onclick="togglePause()">Pause Sim: OFF</button>
+          <span class="badge" id="lbl-teleop-cmd">vx=0.00 vy=0.00 wz=0.00</span>
         </div>
       </div>
     </div>
 
-    <!-- Middle Row: Upgraded Multi-Head YOLO26 Inference Windows Showing ALL Inference Results -->
-    <div class="grid-2">
-      <!-- WINDOW 1: HEAD 1 (YOLO26n-Depth 256-Byte LUT) + STEP 2 (2-Step Thin-Lens DfD) + STEP 3 (2DGS Splats) -->
-      <div class="card" style="border-color:#0284c7;">
-        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-          <h2 style="font-size:14px; font-weight:700; margin:0; color:#38bdf8;">
-            🧠 YOLO26 Inference Window 1 — `Head 1: yolo26n-depth` + `Step 2: 2-Step DfD` + `Step 3: 2DGS Splats`
-          </h2>
-          <div style="display:flex; gap:6px; align-items:center;">
-            <span class="badge" id="win-depth-badge">Lq:[14..233] | α=1.00</span>
-          </div>
-        </div>
-        <p style="font-size:11.5px; opacity:0.85; margin:0 0 6px 0;">
-          <b>Pane 1A:</b> `16×12` Log-Depth LUT `q_u8` &amp; Calibrated Metric Depth `d_m` (m). <b>Pane 1B:</b> Standalone `2-Step Thin-Lens DfD` (`d_near=0.35m` &amp; `d_far=1.10m` Focus Frames + DfD Metric Depth `d_dfd`). <b>Pane 1C:</b> WebGL2 `hbb1` Perspective Ray-Splat 2DGS Reconstruction (3σ, 0 Tris).
-        </p>
-        <canvas id="cv-win-depth" width="640" height="258"></canvas>
+    <div class="card">
+      <h2>Teleop Drive (Hold Keys or Click Keycaps)</h2>
+      <div class="row">
+        <div class="keycap" id="key-w" onpointerdown="holdKey('w',true)" onpointerup="holdKey('w',false)" onpointerleave="holdKey('w',false)">W +Fwd</div>
+        <div class="keycap" id="key-s" onpointerdown="holdKey('s',true)" onpointerup="holdKey('s',false)" onpointerleave="holdKey('s',false)">S -Back</div>
+        <div class="keycap" id="key-a" onpointerdown="holdKey('a',true)" onpointerup="holdKey('a',false)" onpointerleave="holdKey('a',false)">A YawL</div>
+        <div class="keycap" id="key-d" onpointerdown="holdKey('d',true)" onpointerup="holdKey('d',false)" onpointerleave="holdKey('d',false)">D YawR</div>
+        <div class="keycap" id="key-q" onpointerdown="holdKey('q',true)" onpointerup="holdKey('q',false)" onpointerleave="holdKey('q',false)">Q StrafeL</div>
+        <div class="keycap" id="key-e" onpointerdown="holdKey('e',true)" onpointerup="holdKey('e',false)" onpointerleave="holdKey('e',false)">E StrafeR</div>
+        <div class="keycap" id="key-space" onclick="stopDuckNow()" style="border-color:#ef4444; color:#fca5a5;">SPACE Stop</div>
+        <div class="keycap" id="key-j" onpointerdown="holdKey('j',true)" onpointerup="holdKey('j',false)" onpointerleave="holdKey('j',false)">J HeadL</div>
+        <div class="keycap" id="key-l" onpointerdown="holdKey('l',true)" onpointerup="holdKey('l',false)" onpointerleave="holdKey('l',false)">L HeadR</div>
+        <button class="btn" id="btn-headscan" onclick="toggleHeadScan()">Auto Head Sweep: OFF</button>
       </div>
-
-      <!-- WINDOW 2: HEAD 2 (Always-On YOLO26n-Seg + 32-D Prototypes) + HEAD 3 (YOLO26n-Pose 17-Keypoint Skeleton) + 2.5D Ankle Tag -->
-      <div class="card" style="border-color:#f97316;">
-        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-          <h2 style="font-size:14px; font-weight:700; margin:0; color:#fb923c;">
-            🧠 YOLO26 Inference Window 2 — `Head 2: yolo26n-seg (32-D Protos)` + `Head 3: yolo26n-pose (17-Kpt)` + `Ankle Tag`
-          </h2>
-          <span class="badge" style="color:#fb923c; border-color:rgba(251,146,60,0.4);" id="win-sem-badge">STATIC=180 | PERSON=12</span>
-        </div>
-        <p style="font-size:11.5px; opacity:0.85; margin:0 0 6px 0;">
-          <b>Pane 2A:</b> `yolo26n-seg` Person Instances (`Mother`/`Stranger` boxes) + `VC4` Optical Flow. <b>Pane 2B:</b> `P(Dynamic)` Matrix + Live `32-D` Prototype Vector Bars &amp; Cosine Sim. <b>Pane 2C:</b> `yolo26n-pose` 17-Keypoint Skeleton &amp; Wrist-Cross Ratio + `2.5D Ankle Tag`.
-        </p>
-        <canvas id="cv-win-sem" width="640" height="258"></canvas>
+      <div class="row" style="margin-top:8px; padding-top:8px; border-top:1px solid #1e293b;">
+        <span style="font-size:12px; color:#94a3b8; font-weight:700;">Head RPY:</span>
+        <label style="font-size:12px; color:#cbd5e1; display:flex; align-items:center; gap:4px;">
+          Roll <input type="range" id="sld-head-roll" min="-0.60" max="0.60" step="0.02" value="0" oninput="setHeadRPY()" style="width:92px;" />
+          <span class="badge" id="lbl-head-roll" style="min-width:44px; text-align:center;">0&deg;</span>
+        </label>
+        <label style="font-size:12px; color:#cbd5e1; display:flex; align-items:center; gap:4px;">
+          Pitch <input type="range" id="sld-head-pitch" min="-0.75" max="0.75" step="0.02" value="0" oninput="setHeadRPY()" style="width:92px;" />
+          <span class="badge" id="lbl-head-pitch" style="min-width:44px; text-align:center;">0&deg;</span>
+        </label>
+        <label style="font-size:12px; color:#cbd5e1; display:flex; align-items:center; gap:4px;">
+          Yaw <input type="range" id="sld-head-yaw" min="-0.85" max="0.85" step="0.02" value="0" oninput="setHeadRPY()" style="width:92px;" />
+          <span class="badge" id="lbl-head-yaw" style="min-width:44px; text-align:center;">0&deg;</span>
+        </label>
+        <button class="btn" onclick="resetHeadRPY()">Center Head</button>
       </div>
     </div>
 
-    <!-- Bottom Row: Verified RL Behavior Deck (11 Working RL Policies + 6. Perception Reflex & Party-Trick Behaviors) -->
-    <div class="card" style="border-color:rgba(168,85,247,0.5);">
-      <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px;">
-        <div>
-          <h2 style="font-size:15px; font-weight:700; margin:0; color:#c084fc;">
-            🦆 Verified RL Behavior Deck (11 Working RL Policies + 6. Perception Reflex &amp; Party-Trick Behaviors)
-          </h2>
-          <p style="font-size:11.5px; opacity:0.82; margin:2px 0 0 0;">
-            Click any verified RL behavior below to immediately load its trained `.npz` policy into the 50 Hz controller in MuJoCo (auto-recovers via `get up` and returns to `xgoduck_walk`).
-          </p>
-        </div>
-        <div style="display:flex; gap:8px; align-items:center;">
-          <span class="badge" style="color:#4ade80; border-color:rgba(74,222,128,0.45); font-family:monospace; font-size:12px;" id="lbl-active-rl-skill">Active RL Policy: xgoduck_walk (50 Hz Bipedal Walk)</span>
-          <button class="btn" onclick="triggerRlSkill('xgoduck_walk')" style="border-color:#38bdf8; color:#bae6fd; font-size:11.5px;">🔄 Reset to Default Walk (`xgoduck_walk`)</button>
-        </div>
+    <div class="card">
+      <h2>Navigation, D* Lite Waypoints &amp; Mother Ankle Target</h2>
+      <div class="row" style="margin-bottom:8px;">
+        <button class="btn" id="btn-patrol" onclick="togglePatrol()">Auto-Patrol: OFF</button>
+        <button class="btn" onclick="setWaypoint(0.85, -0.70)">WP: Goal (0.85, -0.70)</button>
+        <button class="btn" onclick="setWaypoint(0.82, -0.42)">WP: Steps (0.82, -0.42)</button>
+        <button class="btn" onclick="setWaypoint(0.00, -0.70)">WP: Home (0.00, -0.70)</button>
+        <span style="font-size:12px; color:#94a3b8; margin-left:4px;">Custom WP:</span>
+        <input type="number" id="inp-wp-x" value="0.85" step="0.05" />
+        <input type="number" id="inp-wp-y" value="-0.70" step="0.05" />
+        <button class="btn" onclick="setCustomWaypoint()">Go</button>
       </div>
+      <div class="row">
+        <button class="btn" id="btn-follow-ankle" onclick="toggleFollowAnkle()">Follow Ankle: OFF</button>
+        <button class="btn" onclick="moveAnkleTarget(0.74, -0.78, false)">Ankle Visible (0.74, -0.78)</button>
+        <button class="btn" onclick="moveAnkleTarget(0.78, -0.51, false)" style="border-color:#f97316;">Occlude Ankle (0.78, -0.51)</button>
+        <button class="btn" id="btn-ankle-walk" onclick="toggleAnkleAutoWalk()">Auto-Stroll Ankle: OFF</button>
+        <span style="font-size:12px; color:#94a3b8; margin-left:4px;">Ankle XY:</span>
+        <input type="number" id="inp-ax" value="0.74" step="0.05" />
+        <input type="number" id="inp-ay" value="-0.78" step="0.05" />
+        <button class="btn" onclick="setCustomAnkle()">Place</button>
+      </div>
+    </div>
 
-      <div style="display:grid; grid-template-columns:1.35fr 1fr; gap:10px; font-size:11.5px;">
-        <!-- Verified Working RL Policies (11 RL Nets) -->
-        <div style="background:rgba(15,23,42,0.85); border:1px solid rgba(56,189,248,0.45); border-radius:8px; padding:8px 10px;">
-          <div style="font-weight:700; color:#38bdf8; margin-bottom:6px;">✅ Verified Working RL Policies (11 Trained RL Nets)</div>
-          <div style="display:flex; flex-wrap:wrap; gap:6px;">
-            <button class="btn" onclick="triggerRlSkill('xgoduck_walk')" title="LuwuDynamics 50Hz omnidirectional walk + 4-DoF head tracking (vx=0.18 m/s)">🦆 `xgoduck_walk`</button>
-            <button class="btn" onclick="triggerRlSkill('getup')" title="LuwuDynamics autonomous supine/prone fall recovery to standing (1.2s)">⬆️ `get up`</button>
-            <button class="btn" onclick="triggerRlSkill('moonwalk')" title="fffiloni backward gliding Michael Jackson moonwalk (vx=-0.15 m/s, 5.0s)">🌙 `moonwalk`</button>
-            <button class="btn" onclick="triggerRlSkill('groove_dance')" title="kramp rhythmic knee bounce with planted feet &amp; head sway (6.0s)">🎶 `groove`</button>
-            <button class="btn" onclick="triggerRlSkill('dance_120bpm')" title="vbonnet energetic 120 BPM 4-beat rave dance routine (6.0s)">🎧 `danse_120bpm`</button>
-            <button class="btn" onclick="triggerRlSkill('happy_hop')" title="joanfox joyful vertical two-foot hop with upbeat head nod (3.0s)">🥳 `happy hop`</button>
-            <button class="btn" onclick="triggerRlSkill('peck_seeds')" title="tfrere 2.2s phase-driven hen foraging beak pecking motion (4.4s)">🌾 `peck seeds`</button>
-            <button class="btn" onclick="triggerRlSkill('play_dead')" title="tfrere dramatic flat collapse onto floor + getup recovery (4.5s)">💀 `play dead`</button>
-            <button class="btn" onclick="triggerRlSkill('pick')" title="LuwuDynamics deep squat reaching beak to ground to pick object (3.5s)">🤏 `pick`</button>
-            <button class="btn" onclick="triggerRlSkill('ballkick_right')" title="LuwuDynamics balance on left leg &amp; swing right foot to kick soccer ball (2.0s)">⚽ `ballkick right`</button>
-            <button class="btn" onclick="triggerRlSkill('ballkick_left')" title="LuwuDynamics balance on right leg &amp; swing left foot to kick soccer ball (2.0s)">⚽ `ballkick left`</button>
-          </div>
-        </div>
+    <div class="card">
+      <h2>Perception Reflexes, Party Tricks &amp; MuJoCo 4.0 Filament PBR</h2>
+      <div class="row" style="margin-bottom:8px;">
+        <button class="btn" onclick="triggerParty('trigger_dfd')">2-Step Lens Focus DfD (V)</button>
+        <button class="btn" onclick="triggerParty('bump_map3')">Bump Body -> Map 3 (B)</button>
+        <button class="btn" onclick="triggerParty('look_up_hug')">Whistle "look up" + Hug (U)</button>
+        <button class="btn" onclick="triggerParty('look_up_no_pose')">Whistle "look up" No Pose (I)</button>
+        <button class="btn" onclick="triggerParty('cut_it_out')">Whistle "cut it out" (C)</button>
+        <span class="badge" id="lbl-party-status">Ready</span>
+      </div>
+      <div class="row">
+        <button class="btn active" id="btn-fil-shadows" onclick="toggleFilament('shadows')">Soft Shadows: ON</button>
+        <button class="btn active" id="btn-fil-reflect" onclick="toggleFilament('reflections')">PBR Reflections: ON</button>
+        <button class="btn active" id="btn-fil-postfx" onclick="toggleFilament('post_processing')">ACES Post-FX: ON</button>
+        <button class="btn active" id="btn-fil-haze" onclick="toggleFilament('haze')">Haze &amp; Skybox: ON</button>
+      </div>
+    </div>
 
-        <!-- Category 6: Perception-Driven Reflex & Whistle Party-Trick Behaviors -->
-        <div style="background:rgba(15,23,42,0.85); border:1px solid rgba(232,121,249,0.45); border-radius:8px; padding:8px 10px;">
-          <div style="font-weight:700; color:#e879f9; margin-bottom:6px;">🧠 6. Perception Reflex &amp; Party-Trick Behaviors</div>
-          <div style="display:flex; flex-wrap:wrap; gap:6px;">
-            <button class="btn" id="btn-trigger-dfd" onclick="triggerPartyCommand('trigger_dfd')" style="border-color:#38bdf8; color:#7dd3fc;" title="Step 2 (Key V): Toggle Standalone 2-Step Thin-Lens Focus/Defocus Depth Estimation Sweep (d_near=0.35m, d_far=1.10m) across all 16x12 macroblocks">🔍 2-Step Focus Depth (DfD)</button>
-            <button class="btn" onclick="moveAnkleTarget(0.78, -0.51, false)" title="Occlude Ankle Tag behind Bollard -> Triggers Anxious Sprint (vx=0.35 m/s, scale=1.35x) + 2-Step DfD">🔥 Anxious Occlusion Sprint</button>
-            <button class="btn" id="btn-bump-map3" onclick="triggerPartyCommand('bump_map3')" style="border-color:#d946ef; color:#f5d0fe;" title="Step 1 (Key B): Stamp Map 3 -> Back-Off (vx=-0.18 m/s) -> Look-At (pitch=+0.18 rad) w/ 2-Step DfD -> Assign Map 1/2">💥 Map 3 Back-Off &amp; Inspect</button>
-            <button class="btn" onclick="triggerPartyCommand('look_up_hug')" title="Step 4: Pitch head UP (-0.45 rad) -> yolo26n-pose detects Hugging Pose -> yolo26n-seg Imprint &amp; Follow">🤗 Hug-Pose Imprint Follow</button>
-            <button class="btn" onclick="triggerPartyCommand('look_up_no_pose')" title="Step 4: Pitch head UP (-0.45 rad) -> No key pose -> Confused Head-Roll Shake (±0.35 rad)">🤔 Confused Head-Roll Tilt</button>
-            <button class="btn" onclick="triggerPartyCommand('cut_it_out')" title="Step 6: Break Stranger Imprint -> Spin Scan (wz=1.10 rad/s) w/ yolo26n-seg for Mother -> Return">🛑 Return-to-Mother Spin</button>
-          </div>
-        </div>
+    <div class="card">
+      <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+        <h2 style="margin:0;">Verified RL Policy Zoo (50 Hz Controllers)</h2>
+        <span class="badge" id="lbl-rl-skill">Active RL: xgoduck_walk</span>
+      </div>
+      <div class="row" style="margin-bottom:8px;">
+        <button class="btn" onclick="triggerRlSkill('xgoduck_walk')">xgoduck_walk</button>
+        <button class="btn" onclick="triggerRlSkill('getup')">getup</button>
+        <button class="btn" onclick="triggerRlSkill('moonwalk')">moonwalk</button>
+        <button class="btn" onclick="triggerRlSkill('groove_dance')">groove_dance</button>
+        <button class="btn" onclick="triggerRlSkill('dance_120bpm')">dance_120bpm</button>
+        <button class="btn" onclick="triggerRlSkill('happy_hop')">happy_hop</button>
+        <button class="btn" onclick="triggerRlSkill('peck_seeds')">peck_seeds</button>
+        <button class="btn" onclick="triggerRlSkill('play_dead')">play_dead</button>
+        <button class="btn" onclick="triggerRlSkill('pick')">pick</button>
+        <button class="btn" onclick="triggerRlSkill('ballkick_right')">ballkick_right</button>
+        <button class="btn" onclick="triggerRlSkill('ballkick_left')">ballkick_left</button>
+      </div>
+      <div class="row">
+        <span style="font-size:12px; color:#94a3b8;">All 31 RL Skills:</span>
+        <select id="sel-rl-all"></select>
+        <button class="btn" onclick="triggerRlSkill(document.getElementById('sel-rl-all').value)">Run Selected</button>
+        <button class="btn" onclick="triggerRlSkill('xgoduck_walk')">Reset Walk</button>
       </div>
     </div>
   </div>
 
   <script>
-    const BENCH = __BENCH_JSON_PLACEHOLDER__;
     const LIVE_API_BASE = window.location.protocol.startsWith('http') ? '' : 'http://127.0.0.1:__LIVE_PORT__';
-    let curKf = Math.max(0, BENCH.keyframes.length - 1);
-    let viewMode = 'both'; // 'base' | 'gp' | 'both'
-    let playing = true;
-    let liveFollow = true;
-    let selectedPatchIdx = 18;
-    let orbitAz = -0.65, orbitEl = 0.55, draggingOrbit = false, draggingPan = false, lastMouseX = 0, lastMouseY = 0;
-    let pangolinZoom = 1.0, pangolinPanX = 0.0, pangolinPanY = 0.0;
+    const ALL_RL_SKILLS = __RL_SKILLS_JSON__;
+    const selRl = document.getElementById('sel-rl-all');
+    ALL_RL_SKILLS.forEach(s => { const opt = document.createElement('option'); opt.value = s; opt.textContent = s; selRl.appendChild(opt); });
+
+    const state = {
+      paused: false,
+      patrol: false,
+      wp_active: false,
+      wp_x: 0.85,
+      wp_y: -0.70,
+      follow_ankle: false,
+      ankle_auto_walk: false,
+      ankle_x: 0.74,
+      ankle_y: -0.78,
+      auto_head: false,
+      vx: 0.0,
+      vy: 0.0,
+      wz: 0.0,
+      head_roll: 0.0,
+      head_pitch: 0.0,
+      head_yaw: 0.0,
+      filament_opts: { shadows: true, reflections: true, post_processing: true, haze: true },
+    };
     const heldKeys = {};
-    let latchedVx = 0.0, latchedVy = 0.0, latchedWz = 0.0;
-    let activeDriveKey = '';
-    let patrolMode = false;
-    let wpActive = false;
-    let wpTarget = { x: 0.85, y: -0.70, label: 'Goal' };
-    let followAnkleMode = false;
-    let ankleAutoWalk = false;
-    let ankleTargetXY = { x: 0.65, y: -0.75 };
-    let autoHeadScan = true;
-    let manualHeadYaw = 0.0;
 
-    // Preload base64 images for all keyframes and maintain last-decoded fallback so canvases NEVER flash black during async decode!
-    const cleanImgs = [], rsImgs = [];
-    const lastValidImgCache = { clean: null, rs: null, dfdNear: null, dfdFar: null };
-    const b64ImgPool = {};
-    function getB64ImgCached(b64Str, cacheKey) {
-      if (!b64Str) return lastValidImgCache[cacheKey] || null;
-      let im = b64ImgPool[b64Str];
-      if (!im) {
-        const keys = Object.keys(b64ImgPool);
-        if (keys.length > 24) delete b64ImgPool[keys[0]];
-        im = new Image();
-        im.onload = () => {
-          lastValidImgCache[cacheKey] = im;
-          renderAll();
-        };
-        im.src = b64Str;
-        b64ImgPool[b64Str] = im;
-      }
-      if (im.complete && im.naturalWidth > 0) {
-        lastValidImgCache[cacheKey] = im;
-        return im;
-      }
-      return lastValidImgCache[cacheKey] || null;
-    }
-    function getReadyImg(imgArr, idx, cacheKey) {
-      for (let i = Math.min(idx, imgArr.length - 1); i >= 0; i--) {
-        const im = imgArr[i];
-        if (im && im.complete && im.naturalWidth > 0) {
-          if (cacheKey) lastValidImgCache[cacheKey] = im;
-          return im;
-        }
-      }
-      return cacheKey ? lastValidImgCache[cacheKey] : null;
-    }
-    function syncImagesFromBench() {
-      while (cleanImgs.length < BENCH.keyframes.length) {
-        const idx = cleanImgs.length;
-        const k = BENCH.keyframes[idx];
-        const ic = new Image(); ic.src = k.img_clean_b64; cleanImgs.push(ic);
-        const ir = new Image(); ir.src = k.img_rs_b64; rsImgs.push(ir);
-        if (idx === 0 || idx === BENCH.keyframes.length - 1) {
-          ic.onload = () => renderAll();
-          ir.onload = () => renderAll();
-        }
-      }
-      document.getElementById('rng-kf').max = Math.max(0, BENCH.keyframes.length - 1);
-    }
-    syncImagesFromBench();
-
-    function toggleLive() {
-      liveFollow = !liveFollow;
-      const b = document.getElementById('btn-live');
-      if (liveFollow) {
-        b.classList.add('active');
-        b.style.background = '#be123c';
-        b.textContent = '🔴 Live MuJoCo Follow';
-      } else {
-        b.classList.remove('active');
-        b.style.background = '#1e293b';
-        b.textContent = '⚪ Live Follow Paused';
-      }
+    function recomputeDrive() {
+      let vx = 0, vy = 0, wz = 0, any = false;
+      if (heldKeys['w']) { vx += 0.29; any = true; }
+      if (heldKeys['s']) { vx -= 0.22; any = true; }
+      if (heldKeys['a']) { wz += 1.35; any = true; }
+      if (heldKeys['d']) { wz -= 1.35; any = true; }
+      if (heldKeys['q']) { vy += 0.24; any = true; }
+      if (heldKeys['e']) { vy -= 0.24; any = true; }
+      if (any) { state.patrol = false; state.wp_active = false; state.follow_ankle = false; }
+      state.vx = vx; state.vy = vy; state.wz = wz;
     }
 
-    function setMode(m) {
-      viewMode = m;
-      ['base', 'gp', 'both'].forEach(id => {
-        const b = document.getElementById('mode-btn-' + id);
-        if (id === m) b.classList.add('active'); else b.classList.remove('active');
-      });
-      renderAll();
-    }
-
-    function togglePlay() {
-      playing = !playing;
-      document.getElementById('btn-play').textContent = playing ? '⏸ Pause' : '▶ Play';
-    }
-
-    function onScrubKf(val) {
-      curKf = parseInt(val, 10);
-      liveFollow = false;
-      const b = document.getElementById('btn-live');
-      b.classList.remove('active');
-      b.style.background = '#1e293b';
-      b.textContent = '⚪ Live Follow Paused';
-      renderAll();
-    }
-
-    function updateHeaderBadges() {
-      const s = BENCH.summary;
-      const hdr = document.getElementById('hdr-ate-badge');
-      if (hdr && s) {
-        if (s.ate_gtsam_rmse_m !== undefined) {
-          hdr.textContent = `ATE RMSE: ${s.ate_base_rmse_m}m → ${s.ate_gp_rmse_m}m (GP) → ${s.ate_gtsam_rmse_m}m (GTSAM+2DGS-ICP, -${s.ate_gtsam_improvement_pct}%, LC=${s.surfel_icp_loop_closures || 0})`;
-        } else {
-          hdr.textContent = `ATE RMSE Reduced by ${s.ate_improvement_pct}% (${s.ate_base_rmse_m}m → ${s.ate_gp_rmse_m}m)`;
-        }
-      }
-    }
-
-    //Helper to determine the unified Active 3D Goal [x, y, z, label, isOccluded] across Pangolin 3D and D* Lite 2D Map
-    function getActive3DGoalInfo(kf) {
-      const yf = kf.yolo26_flame || {};
-      const rm = yf.ring_map || {};
-      const imp = yf.imprint_state || rm.imprint_state || {};
-      const atag = yf.ankle_tag || rm.ankle_tag || {};
-      if (wpActive) {
-        return { xyz: [wpTarget.x, wpTarget.y, 0.085], label: `WAYPOINT: ${wpTarget.label}`, occluded: false, mode: 'WAYPOINT' };
-      }
-      if (imp.mode === 'IMPRINTED_ON_HUGGER' && imp.hugger_xyz) {
-        return { xyz: imp.hugger_xyz, label: '3D GOAL: IMPRINTED HUGGER', occluded: !!imp.hugger_occluded, mode: 'HUGGER' };
-      }
-      if (imp.mode === 'RETURNING_TO_MOTHER' && imp.active_goal_xyz) {
-        return { xyz: imp.active_goal_xyz, label: '3D GOAL: ORIGINAL MOTHER', occluded: false, mode: 'MOTHER' };
-      }
-      if (atag && atag.last_seen_xyz) {
-        return {
-          xyz: atag.last_seen_xyz,
-          label: atag.occluded ? '3D GOAL: LAST-SEEN OCCLUDED TAG' : '3D GOAL: MOTHER ANKLE TAG',
-          occluded: !!atag.occluded,
-          mode: 'ANKLE_TAG'
-        };
-      }
-      const pxyz = rm.planned_path_xyz;
-      if (pxyz && pxyz.length > 0) {
-        const lastP = pxyz[pxyz.length - 1];
-        return { xyz: [lastP[0], lastP[1], 0.085], label: '3D GOAL', occluded: false, mode: 'DEFAULT' };
-      }
-      return { xyz: [0.85, -0.70, 0.085], label: '3D GOAL', occluded: false, mode: 'DEFAULT' };
-    }
-
-    function renderCameraPanel(kf) {
-      const cv = document.getElementById('cv-cam');
-      const ctx = cv.getContext('2d');
-      const W = cv.width, H = cv.height;
-      ctx.fillStyle = '#060a14';
-      ctx.fillRect(0, 0, W, H);
-
-      const showRs = document.getElementById('chk-show-rs-img').checked;
-      const showYolo = document.getElementById('chk-show-yolo26') && document.getElementById('chk-show-yolo26').checked;
-      const img = getReadyImg(showRs ? rsImgs : cleanImgs, curKf, showRs ? 'rs' : 'clean');
-      if (img) {
-        ctx.imageSmoothingEnabled = false;
-        ctx.drawImage(img, 0, 0, W, H);
-      }
-
-      const sx = W / 160.0, sy = H / 120.0;
-      document.getElementById('cam-reproj-badge').textContent =
-        viewMode === 'base' ? `DM-VIO Reproj: ${kf.reproj_px_base} px` : `GP-Deskew Reproj: ${kf.reproj_px_gp} px`;
-
-      if (showYolo && kf.yolo26_flame) {
-        const yf = kf.yolo26_flame;
-        const rm = yf.ring_map || {};
-        // 1. Highlight macroblocks classified as 1: DYNAMIC_OBJECT (Map 2 Orange-Red)
-        if (yf.sem_tag_grid) {
-          const nRows = yf.sem_tag_grid.length;
-          const nCols = nRows > 0 ? yf.sem_tag_grid[0].length : 16;
-          const mbW = (160.0 / nCols) * sx, mbH = (120.0 / nRows) * sy;
-          for (let r = 0; r < nRows; r++) {
-            const row = yf.sem_tag_grid[r];
-            for (let c = 0; c < row.length; c++) {
-              if (row[c] === 1) {
-                const bx = c * mbW, by = r * mbH;
-                ctx.fillStyle = 'rgba(249, 115, 22, 0.30)';
-                ctx.strokeStyle = 'rgba(251, 146, 60, 0.90)';
-                ctx.lineWidth = 1.2;
-                ctx.fillRect(bx, by, mbW, mbH);
-                ctx.strokeRect(bx, by, mbW, mbH);
-              }
-            }
-          }
-        }
-        // 2. Draw Segmented Person Instances from Head 2 (`yolo26n-seg`)
-        if (yf.person_instances && yf.person_instances.length > 0) {
-          for (const inst of yf.person_instances) {
-            if (!inst.uv_box) continue;
-            const [u0, v0, u1, v1] = inst.uv_box;
-            const bx = u0 * sx, by = v0 * sy, bw = (u1 - u0) * sx, bh = (v1 - v0) * sy;
-            const isMother = inst.kind === 'MOTHER_CANDIDATE';
-            ctx.strokeStyle = isMother ? '#fb923c' : '#c084fc';
-            ctx.lineWidth = 2.0;
-            ctx.setLineDash([4, 2]);
-            ctx.strokeRect(bx, by, bw, bh);
-            ctx.setLineDash([]);
-            ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
-            ctx.fillRect(bx, Math.max(2, by - 14), 135, 13);
-            ctx.fillStyle = isMother ? '#fed7aa' : '#f5d0fe';
-            ctx.font = 'bold 9px monospace';
-            ctx.fillText(`${isMother ? '👩 MOTHER_SEG' : '🧑 STRANGER_SEG'} d=${inst.d_m}m`, bx + 3, Math.max(11, by - 4));
-          }
-        }
-        // 3. Draw Projected D* Lite Path in Lime-Green (#22c55e)
-        if (rm.planned_path_uv && rm.planned_path_uv.length >= 2) {
-          const puv = rm.planned_path_uv;
-          ctx.strokeStyle = '#22c55e';
-          ctx.lineWidth = 2.8;
-          ctx.beginPath();
-          for (let i = 0; i < puv.length; i++) {
-            const ux = puv[i][0] * sx, uy = puv[i][1] * sy;
-            if (i === 0) ctx.moveTo(ux, uy); else ctx.lineTo(ux, uy);
-          }
-          ctx.stroke();
-        }
-        // 4. Draw 2.5D/3D Fiducial Ankle Tag Detection Box or Occluded Last-Seen 3D Goal Indicator
-        const atag = yf.ankle_tag || rm.ankle_tag;
-        if (atag) {
-          const lxyz = atag.last_seen_xyz || [0.74, -0.06, 0.085];
-          if (atag.visible && atag.uv_box) {
-            const [u0, v0, u1, v1] = atag.uv_box;
-            const bx = (u0 - 2) * sx, by = (v0 - 2) * sy;
-            const bw = Math.max(14, (u1 - u0 + 4) * sx), bh = Math.max(14, (v1 - v0 + 4) * sy);
-            ctx.strokeStyle = '#22c55e';
-            ctx.lineWidth = 2.4;
-            ctx.strokeRect(bx, by, bw, bh);
-            ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
-            ctx.fillRect(Math.max(4, bx - 4), Math.max(4, by - 16), 196, 14);
-            ctx.fillStyle = '#4ade80';
-            ctx.font = 'bold 9.5px monospace';
-            ctx.fillText(`🦿 3D GOAL TAG:(${lxyz[0].toFixed(2)},${lxyz[1].toFixed(2)},${lxyz[2].toFixed(2)}m)`, Math.max(6, bx - 2), Math.max(14, by - 5));
-          } else if (atag.occluded) {
-            ctx.fillStyle = 'rgba(127, 29, 29, 0.90)';
-            ctx.strokeStyle = '#22c55e';
-            ctx.lineWidth = 1.8;
-            ctx.fillRect(6, 6, W - 12, 20);
-            ctx.strokeRect(6, 6, W - 12, 20);
-            ctx.fillStyle = '#4ade80';
-            ctx.font = 'bold 9.5px monospace';
-            ctx.fillText(`🔥 OCCLUDED → ANXIOUS SPRINT (0.35m/s) → Last3D:(${lxyz[0].toFixed(2)},${lxyz[1].toFixed(2)},${lxyz[2].toFixed(2)}m)`, 10, 19);
-          }
-        }
-        // 5. Step 1 (Map 3 Obstacle Reflex) & Step 2 (2-Step Differential Depth-from-Defocus DfD) Overlays
-        const colState = yf.collision_state || rm.collision_state || {};
-        const map3CellsCam = rm.obstacle_map3_cells || rm.unresolved_cells_map3 || [];
-        if (colState.active_reflex || map3CellsCam.length > 0) {
-          const huv = colState.hit_uv || [80.0, 78.0];
-          const hxyz = colState.hit_xyz || [0.12, 0.0, 0.12];
-          const bx = Math.max(8, (huv[0] - 20) * sx), by = Math.max(24, (huv[1] - 18) * sy);
-          const bw = 40 * sx, bh = 36 * sy;
-          ctx.fillStyle = 'rgba(217, 70, 239, 0.25)';
-          ctx.strokeStyle = '#d946ef';
-          ctx.lineWidth = 2.6;
-          ctx.fillRect(bx, by, bw, bh);
-          ctx.strokeRect(bx, by, bw, bh);
-          ctx.fillStyle = 'rgba(74, 4, 78, 0.92)';
-          ctx.fillRect(6, 28, W - 12, 20);
-          ctx.strokeRect(6, 28, W - 12, 20);
-          ctx.fillStyle = '#f5d0fe';
-          ctx.font = 'bold 9.5px monospace';
-          ctx.fillText(`🟪 MAP 3 [${colState.status}]: (${hxyz[0].toFixed(2)},${hxyz[1].toFixed(2)})m (${map3CellsCam.length} cells) t=${colState.reflex_elapsed_s || 0}s`, 10, 41);
-        }
-        const dfd = yf.dfd_state || yf.dfd_2step;
-        if (dfd && dfd.active) {
-          const imNear = getB64ImgCached(dfd.img_near_b64, 'dfdNear');
-          const imFar = getB64ImgCached(dfd.img_far_b64, 'dfdFar');
-          if (imNear && imFar) {
-            const pipW = 74, pipH = 54, pipY = 6, pipX0 = W - pipW * 2 - 12;
-            ctx.fillStyle = 'rgba(6, 10, 20, 0.92)';
-            ctx.fillRect(pipX0 - 3, pipY - 2, pipW * 2 + 10, pipH + 17);
-            ctx.drawImage(imNear, pipX0, pipY + 11, pipW, pipH);
-            ctx.drawImage(imFar, pipX0 + pipW + 4, pipY + 11, pipW, pipH);
-            ctx.strokeStyle = '#38bdf8';
-            ctx.lineWidth = 1.2;
-            ctx.strokeRect(pipX0, pipY + 11, pipW, pipH);
-            ctx.strokeStyle = '#4ade80';
-            ctx.strokeRect(pipX0 + pipW + 4, pipY + 11, pipW, pipH);
-            ctx.fillStyle = '#7dd3fc';
-            ctx.font = 'bold 8px monospace';
-            ctx.fillText('Near 0.35m', pipX0 + 3, pipY + 8);
-            ctx.fillStyle = '#86efac';
-            ctx.fillText('Far 1.10m', pipX0 + pipW + 7, pipY + 8);
-          }
-          ctx.fillStyle = 'rgba(12, 74, 110, 0.92)';
-          ctx.strokeStyle = '#38bdf8';
-          ctx.lineWidth = 1.6;
-          ctx.fillRect(6, H - 44, W - 12, 18);
-          ctx.strokeRect(6, H - 44, W - 12, 18);
-          ctx.fillStyle = '#7dd3fc';
-          ctx.font = 'bold 9.5px monospace';
-          ctx.fillText(`🔍 2-STEP DfD (${dfd.doubt_reason}): d_dfd=${dfd.mean_dfd_depth_m || 0.72}m CoC=(${dfd.mean_coc_near_px},${dfd.mean_coc_far_px})px`, 10, H - 32);
-        }
-        // 6. Step 4 & Step 6: Party-Trick Imprint Banner & Head 3 (`yolo26n-pose`) 17-Keypoint Skeleton Overlay
-        const imp = yf.imprint_state || rm.imprint_state;
-        if (imp) {
-          if (imp.mode === 'IMPRINTED_ON_HUGGER') {
-            ctx.fillStyle = 'rgba(6, 78, 59, 0.90)';
-            ctx.strokeStyle = '#34d399';
-            ctx.fillRect(6, H - 23, W - 12, 18);
-            ctx.strokeRect(6, H - 23, W - 12, 18);
-            ctx.fillStyle = '#a7f3d0';
-            ctx.font = 'bold 9.5px monospace';
-            const hxyz = imp.hugger_xyz || [0.68, 0.24, 0.22];
-            ctx.fillText(`🤗 IMPRINTED ON HUGGER (sim=${imp.hugger_cosine_sim}) → Goal:(${hxyz[0].toFixed(2)},${hxyz[1].toFixed(2)})m`, 10, H - 11);
-          } else if (imp.mode === 'CONFUSED_NO_POSE') {
-            ctx.fillStyle = 'rgba(120, 53, 15, 0.90)';
-            ctx.strokeStyle = '#fbbf24';
-            ctx.fillRect(6, H - 23, W - 12, 18);
-            ctx.strokeRect(6, H - 23, W - 12, 18);
-            ctx.fillStyle = '#fde68a';
-            ctx.font = 'bold 9.5px monospace';
-            ctx.fillText(`🤔 CONFUSED (No Hugging Pose in yolo26n-pose) → Head Roll Tilt!`, 10, H - 11);
-          } else if (imp.mode === 'RETURNING_TO_MOTHER') {
-            ctx.fillStyle = 'rgba(49, 46, 129, 0.90)';
-            ctx.strokeStyle = '#818cf8';
-            ctx.fillRect(6, H - 23, W - 12, 18);
-            ctx.strokeRect(6, H - 23, W - 12, 18);
-            ctx.fillStyle = '#c7d2fe';
-            ctx.font = 'bold 9.5px monospace';
-            ctx.fillText(`🛑 "CUT IT OUT!" → Scanning w/ yolo26n-seg for Original Mother!`, 10, H - 11);
-          }
-        }
-        const poseH3 = yf.pose_head3 || yf.pose_result;
-        if (poseH3 && poseH3.active && poseH3.keypoints) {
-          const kp = poseH3.keypoints;
-          const isHug = !!poseH3.is_hugging_pose;
-          ctx.strokeStyle = isHug ? '#4ade80' : '#fbbf24';
-          ctx.lineWidth = 2.2;
-          const links = [
-            ['l_shoulder', 'r_shoulder'],
-            ['l_shoulder', 'l_elbow'],
-            ['l_elbow', 'l_wrist'],
-            ['r_shoulder', 'r_elbow'],
-            ['r_elbow', 'r_wrist'],
-            ['nose', 'l_shoulder'],
-            ['nose', 'r_shoulder']
-          ];
-          for (const [kA, kB] of links) {
-            if (kp[kA] && kp[kB]) {
-              ctx.beginPath();
-              ctx.moveTo(kp[kA][0] * sx, kp[kA][1] * sy);
-              ctx.lineTo(kp[kB][0] * sx, kp[kB][1] * sy);
-              ctx.stroke();
-            }
-          }
-          for (const [kName, pt] of Object.entries(kp)) {
-            ctx.fillStyle = kName.includes('wrist') ? '#f43f5e' : '#38bdf8';
-            ctx.beginPath();
-            ctx.arc(pt[0] * sx, pt[1] * sy, 3.6, 0, Math.PI * 2);
-            ctx.fill();
-          }
-        }
-      }
-
-      // Draw 64 DM-VIO active patches
-      kf.patches.forEach((p, idx) => {
-        const px = p.u * sx, py = p.v * sy;
-        const isSel = idx === selectedPatchIdx;
-        ctx.strokeStyle = isSel ? '#ffffff' : 'rgba(56, 189, 248, 0.75)';
-        ctx.lineWidth = isSel ? 2.2 : 1.1;
-        ctx.strokeRect(px - 3.5, py - 3.5, 7, 7);
-      });
-      // Draw physical VL53L0XV2 Laser Rangefinder Spot (mounted 2.0 cm to Microduck's left of head_camera)
-      if (kf.yolo26_flame && kf.yolo26_flame.tof_laser && kf.yolo26_flame.tof_laser.valid) {
-        const tof = kf.yolo26_flame.tof_laser;
-        const tx = (tof.u || 76.0) * sx, ty = (tof.v || 60.0) * sy;
-        ctx.strokeStyle = '#fb7185';
-        ctx.lineWidth = 2.0;
-        ctx.beginPath(); ctx.arc(tx, ty, 7.5, 0, Math.PI * 2); ctx.stroke();
-        ctx.fillStyle = '#f43f5e';
-        ctx.beginPath(); ctx.arc(tx, ty, 3.8, 0, Math.PI * 2); ctx.fill();
-        ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
-        ctx.fillRect(Math.max(4, tx - 46), Math.max(4, ty + 9), 118, 13);
-        ctx.fillStyle = '#fda4af';
-        ctx.font = 'bold 8.5px monospace';
-        ctx.fillText(`🔴 VL53L0X: ${Number(tof.d_m).toFixed(2)}m`, Math.max(6, tx - 44), Math.max(13, ty + 18));
-      }
-      const selP = kf.patches[selectedPatchIdx] || kf.patches[0];
-      if (selP) {
-        const lblP = document.getElementById('lbl-selected-patch');
-        if (lblP) lblP.textContent = `Patch #${selP.id} (u=${selP.u}, v=${selP.v}, d=${selP.d_m}m)`;
-      }
-    }
-
-    function zoomPangolin(factor) {
-      pangolinZoom = Math.max(0.35, Math.min(4.5, pangolinZoom * factor));
-      renderAll();
-    }
-
-    function resetPangolinView() {
-      orbitAz = -0.65;
-      orbitEl = 0.55;
-      pangolinZoom = 1.0;
-      pangolinPanX = 0.0;
-      pangolinPanY = 0.0;
-      renderAll();
-    }
-
-    let _2dgsGlState = null;
-
-    function get2DGSRasterizer() {
-      if (_2dgsGlState !== null) return _2dgsGlState;
-      const cv = document.createElement('canvas');
-      const gl = cv.getContext('webgl2', {
-        alpha: true,
-        premultipliedAlpha: true,
-        depth: false,
-        antialias: false,
-        preserveDrawingBuffer: true,
-      });
-      if (!gl) {
-        _2dgsGlState = false;
-        return false;
-      }
-      const vsSrc = `#version 300 es
-precision highp float;
-layout(location=0) in vec2 a_quad;
-layout(location=1) in vec4 a_pos_op;
-layout(location=2) in vec4 a_tu;
-layout(location=3) in vec4 a_tv;
-layout(location=4) in vec4 a_nrm;
-layout(location=5) in vec4 a_col;
-
-uniform vec2 u_vp;
-uniform float u_cx;
-uniform float u_cy;
-uniform float u_fx;
-uniform float u_fy;
-uniform float u_dpr;
-uniform vec3 u_cam_pos;
-uniform vec3 u_cam_right;
-uniform vec3 u_cam_up;
-uniform vec3 u_cam_fwd;
-
-flat out vec3 v_pc;
-flat out vec3 v_ac;
-flat out vec3 v_bc;
-flat out vec3 v_nrm_w;
-flat out vec4 v_col;
-flat out vec2 v_center_px;
-flat out float v_opacity;
-
-void main() {
-  vec3 dp = a_pos_op.xyz - u_cam_pos;
-  vec3 pc = vec3(dot(dp, u_cam_right), dot(dp, u_cam_up), dot(dp, u_cam_fwd));
-  if (pc.z <= 0.08) {
-    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-    return;
-  }
-  vec3 ac = vec3(dot(a_tu.xyz, u_cam_right), dot(a_tu.xyz, u_cam_up), dot(a_tu.xyz, u_cam_fwd));
-  vec3 bc = vec3(dot(a_tv.xyz, u_cam_right), dot(a_tv.xyz, u_cam_up), dot(a_tv.xyz, u_cam_fwd));
-
-  float xc = u_cx + u_fx * (pc.x / pc.z);
-  float yc = u_cy - u_fy * (pc.y / pc.z);
-
-  vec2 bmin = vec2(xc, yc);
-  vec2 bmax = vec2(xc, yc);
-  for (int sx = -1; sx <= 1; sx += 2) {
-    for (int sy = -1; sy <= 1; sy += 2) {
-      vec3 qc = pc + float(sx) * 3.0 * ac + float(sy) * 3.0 * bc;
-      float qz = max(0.06, qc.z);
-      float qx = u_cx + u_fx * (qc.x / qz);
-      float qy = u_cy - u_fy * (qc.y / qz);
-      bmin = min(bmin, vec2(qx, qy));
-      bmax = max(bmax, vec2(qx, qy));
-    }
-  }
-  float pad = 2.5 * u_dpr;
-  bmin -= vec2(pad);
-  bmax += vec2(pad);
-  if (bmax.x < 0.0 || bmin.x > u_vp.x || bmax.y < 0.0 || bmin.y > u_vp.y) {
-    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-    return;
-  }
-  bmin = clamp(bmin, vec2(-32.0), u_vp + vec2(32.0));
-  bmax = clamp(bmax, vec2(-32.0), u_vp + vec2(32.0));
-
-  vec2 xp_yp = mix(bmin, bmax, 0.5 * a_quad + 0.5);
-  gl_Position = vec4(2.0 * (xp_yp.x / u_vp.x) - 1.0, 1.0 - 2.0 * (xp_yp.y / u_vp.y), 0.0, 1.0);
-
-  v_pc = pc;
-  v_ac = ac;
-  v_bc = bc;
-  v_center_px = vec2(xc, yc);
-  v_nrm_w = a_nrm.xyz;
-  v_col = a_col;
-  v_opacity = a_pos_op.w;
-}`;
-
-      const fsSrc = `#version 300 es
-precision highp float;
-uniform vec2 u_vp;
-uniform float u_cx;
-uniform float u_cy;
-uniform float u_fx;
-uniform float u_fy;
-uniform float u_filter_inv_sq;
-uniform int u_mode;
-uniform vec3 u_cam_right;
-uniform vec3 u_cam_up;
-uniform vec3 u_cam_fwd;
-
-flat in vec3 v_pc;
-flat in vec3 v_ac;
-flat in vec3 v_bc;
-flat in vec3 v_nrm_w;
-flat in vec4 v_col;
-flat in vec2 v_center_px;
-flat in float v_opacity;
-
-out vec4 fragColor;
-
-void main() {
-  float xp = gl_FragCoord.x;
-  float yp = u_vp.y - gl_FragCoord.y;
-  float rx = (xp - u_cx) / u_fx;
-  float ry = (u_cy - yp) / u_fy;
-
-  // Exact hbb1/2d-gaussian-splatting (SIGGRAPH 2024) ray-splat plane intersection
-  vec3 hu = vec3(v_ac.x - rx * v_ac.z, v_bc.x - rx * v_bc.z, v_pc.x - rx * v_pc.z);
-  vec3 hv = vec3(v_ac.y - ry * v_ac.z, v_bc.y - ry * v_bc.z, v_pc.y - ry * v_pc.z);
-  float det = hu.x * hv.y - hu.y * hv.x;
-  float rho3d = 1e6;
-  float z_hit = v_pc.z;
-  if (abs(det) > 1e-7) {
-    float inv_det = 1.0 / det;
-    float u = (hu.y * hv.z - hu.z * hv.y) * inv_det;
-    float v = (hu.z * hv.x - hu.x * hv.z) * inv_det;
-    float zh = v_pc.z + u * v_ac.z + v * v_bc.z;
-    if (zh > 0.05) {
-      rho3d = u * u + v * v;
-      z_hit = zh;
-    }
-  }
-
-  vec2 dpx = vec2(xp, yp) - v_center_px;
-  float rho2d = u_filter_inv_sq * dot(dpx, dpx);
-  float rho = min(rho3d, rho2d);
-  if (u_mode == 3) {
-    if (rho3d > 4.3) discard;
-    rho = rho3d;
-  } else {
-    if (rho > 9.0) discard;
-  }
-
-  float G = exp(-0.5 * rho);
-  float alpha = min(0.99, v_opacity * G);
-  if (alpha < (1.0 / 255.0)) discard;
-
-  vec3 rayDirW = normalize(rx * u_cam_right + ry * u_cam_up + u_cam_fwd);
-  vec3 nw = normalize(v_nrm_w);
-  if (dot(nw, rayDirW) > 0.0) nw = -nw;
-
-  vec3 col;
-  if (u_mode == 1) {
-    col = 0.5 * nw + 0.5;
-  } else if (u_mode == 2) {
-    float tx = clamp((z_hit - 0.25) / 2.20, 0.0, 1.0);
-    col = clamp(vec3(1.5 - abs(4.0 * tx - 3.0), 1.5 - abs(4.0 * tx - 2.0), 1.5 - abs(4.0 * tx - 1.0)), 0.0, 1.0);
-  } else {
-    vec3 viewDir = -rayDirW;
-    vec3 lightDir = normalize(vec3(0.32, -0.28, 0.90));
-    vec3 halfVec = normalize(viewDir + lightDir);
-    float diff = 0.82 + 0.18 * max(0.0, dot(nw, lightDir));
-    float spec = 0.07 * pow(max(0.0, dot(nw, halfVec)), 14.0);
-    col = clamp(v_col.rgb * diff + vec3(spec), 0.0, 1.0);
-    if (v_col.a > 3.5 && rho3d > 3.2) {
-      col = mix(col, vec3(0.75, 0.52, 0.99), 0.48);
-    }
-    if (u_mode == 3) {
-      float r3 = sqrt(rho3d);
-      if (abs(r3 - 1.0) < 0.08) col = mix(col, vec3(0.98, 0.99, 1.0), 0.68);
-      else if (abs(r3 - 2.0) < 0.08) col = mix(col, vec3(0.22, 0.74, 0.97), 0.72);
-    }
-  }
-  fragColor = vec4(col * alpha, alpha);
-}`;
-
-      const compileSh = (tp, src) => {
-        const s = gl.createShader(tp);
-        gl.shaderSource(s, src);
-        gl.compileShader(s);
-        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
-          gl.deleteShader(s);
-          return null;
-        }
-        return s;
-      };
-      const vs = compileSh(gl.VERTEX_SHADER, vsSrc);
-      const fs = compileSh(gl.FRAGMENT_SHADER, fsSrc);
-      if (!vs || !fs) {
-        _2dgsGlState = false;
-        return false;
-      }
-      const prog = gl.createProgram();
-      gl.attachShader(prog, vs);
-      gl.attachShader(prog, fs);
-      gl.linkProgram(prog);
-      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-        _2dgsGlState = false;
-        return false;
-      }
-
-      const vao = gl.createVertexArray();
-      gl.bindVertexArray(vao);
-      const quadBuf = gl.createBuffer();
-      gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
-      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-      gl.enableVertexAttribArray(0);
-      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-
-      const instBuf = gl.createBuffer();
-      gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
-      const stride = 20 * 4;
-      for (let loc = 1; loc <= 5; loc++) {
-        gl.enableVertexAttribArray(loc);
-        gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, stride, (loc - 1) * 16);
-        gl.vertexAttribDivisor(loc, 1);
-      }
-      gl.bindVertexArray(null);
-
-      _2dgsGlState = {
-        cv, gl, prog, vao, instBuf,
-        f32: new Float32Array(2048 * 20),
-        u_vp: gl.getUniformLocation(prog, 'u_vp'),
-        u_cx: gl.getUniformLocation(prog, 'u_cx'),
-        u_cy: gl.getUniformLocation(prog, 'u_cy'),
-        u_fx: gl.getUniformLocation(prog, 'u_fx'),
-        u_fy: gl.getUniformLocation(prog, 'u_fy'),
-        u_dpr: gl.getUniformLocation(prog, 'u_dpr'),
-        u_filter_inv_sq: gl.getUniformLocation(prog, 'u_filter_inv_sq'),
-        u_mode: gl.getUniformLocation(prog, 'u_mode'),
-        u_cam_pos: gl.getUniformLocation(prog, 'u_cam_pos'),
-        u_cam_right: gl.getUniformLocation(prog, 'u_cam_right'),
-        u_cam_up: gl.getUniformLocation(prog, 'u_cam_up'),
-        u_cam_fwd: gl.getUniformLocation(prog, 'u_cam_fwd'),
-      };
-      return _2dgsGlState;
-    }
-
-    function render2DGSWebGL(surfels, cam, mode, blendRgbTex, W, H) {
-      const st = get2DGSRasterizer();
-      if (!st || !surfels || surfels.length === 0) return null;
-      const dpr = 2.0;
-      const pw = Math.round(W * dpr), ph = Math.round(H * dpr);
-      if (st.cv.width !== pw || st.cv.height !== ph) {
-        st.cv.width = pw;
-        st.cv.height = ph;
-      }
-      const { gl, prog, vao, instBuf } = st;
-      const { camPos, eRight, eUp, eFwd, cx, cy, fx, fy } = cam;
-
-      const ordered = [];
-      for (let i = 0; i < surfels.length; i++) {
-        const sf = surfels[i];
-        if (!sf.xyz || sf.xyz.length < 3) continue;
-        const dx = sf.xyz[0] - camPos[0], dy = sf.xyz[1] - camPos[1], dz = sf.xyz[2] - camPos[2];
-        const pz = dx * eFwd[0] + dy * eFwd[1] + dz * eFwd[2];
-        if (pz > 0.08) ordered.push({ sf, pz });
-      }
-      if (ordered.length === 0) return null;
-      ordered.sort((a, b) => b.pz - a.pz);
-
-      const n = ordered.length;
-      if (st.f32.length < n * 20) st.f32 = new Float32Array(Math.max(n, 4096) * 20);
-      const buf = st.f32;
-      for (let i = 0; i < n; i++) {
-        const sf = ordered[i].sf;
-        const xyz = sf.xyz;
-        const nrm = sf.normal || [0, 0, 1];
-        let nx = nrm[0], ny = nrm[1], nz = nrm[2];
-        const nn = Math.hypot(nx, ny, nz) || 1.0;
-        nx /= nn; ny /= nn; nz /= nn;
-
-        const suv = sf.sigma_uv;
-        const fbR = Math.max(0.014, sf.radius || 0.025);
-        const su = (suv && suv.length >= 2) ? Math.max(0.005, suv[0]) : 0.5 * fbR;
-        const sv = (suv && suv.length >= 2) ? Math.max(0.005, suv[1]) : 0.5 * fbR;
-
-        let tu0 = 0.0, tu1 = 0.0, tu2 = 0.0, tun = 0.0;
-        if (sf.tangent_u && sf.tangent_u.length >= 3) {
-          const dn = sf.tangent_u[0] * nx + sf.tangent_u[1] * ny + sf.tangent_u[2] * nz;
-          tu0 = sf.tangent_u[0] - dn * nx;
-          tu1 = sf.tangent_u[1] - dn * ny;
-          tu2 = sf.tangent_u[2] - dn * nz;
-          tun = Math.hypot(tu0, tu1, tu2);
-        }
-        if (tun < 1e-4) {
-          const rxRef = Math.abs(nz) < 0.90 ? 0.0 : 1.0;
-          const rzRef = Math.abs(nz) < 0.90 ? 1.0 : 0.0;
-          tu0 = -rzRef * ny;
-          tu1 = rzRef * nx - rxRef * nz;
-          tu2 = rxRef * ny;
-          tun = Math.hypot(tu0, tu1, tu2) || 1.0;
-        }
-        tu0 /= tun; tu1 /= tun; tu2 /= tun;
-        let tv0 = ny * tu2 - nz * tu1;
-        let tv1 = nz * tu0 - nx * tu2;
-        let tv2 = nx * tu1 - ny * tu0;
-        const tvn = Math.hypot(tv0, tv1, tv2) || 1.0;
-        tv0 /= tvn; tv1 /= tvn; tv2 /= tvn;
-
-        const cls = sf.cls || 'flat';
-        const clsId = cls === 'overhang' ? 4.0 : (cls === 'obstacle' ? 3.0 : (cls === 'step' ? 2.0 : (cls === 'ramp' ? 1.0 : 0.0)));
-        const zVal = sf.z_top_m !== undefined ? Math.max(xyz[2], sf.z_top_m) : xyz[2];
-        let op = Math.max(0.32, Math.min(0.98, sf.opacity !== undefined ? sf.opacity : 0.92));
-
-        let rC = 0.22, gC = 0.74, bC = 0.97;
-        if (blendRgbTex && sf.rgb) {
-          rC = sf.rgb[0] / 255.0;
-          gC = sf.rgb[1] / 255.0;
-          bC = sf.rgb[2] / 255.0;
-        } else {
-          if (cls === 'overhang') { rC = 0.66; gC = 0.33; bC = 0.97; }
-          else if (cls === 'obstacle') {
-            if (zVal >= 0.22) { rC = 0.22; gC = 0.74; bC = 0.97; }
-            else { rC = 0.05; gC = 0.65; bC = 0.91; }
-          } else if (cls === 'step' || cls === 'ramp') { rC = 0.22; gC = 0.74; bC = 0.97; }
-          else { rC = 0.13; gC = 0.61; bC = 0.84; op *= 0.80; }
-        }
-
-        const off = i * 20;
-        buf[off + 0] = xyz[0]; buf[off + 1] = xyz[1]; buf[off + 2] = xyz[2]; buf[off + 3] = op;
-        buf[off + 4] = tu0 * su; buf[off + 5] = tu1 * su; buf[off + 6] = tu2 * su; buf[off + 7] = 0.0;
-        buf[off + 8] = tv0 * sv; buf[off + 9] = tv1 * sv; buf[off + 10] = tv2 * sv; buf[off + 11] = 0.0;
-        buf[off + 12] = nx; buf[off + 13] = ny; buf[off + 14] = nz; buf[off + 15] = 0.0;
-        buf[off + 16] = rC; buf[off + 17] = gC; buf[off + 18] = bC; buf[off + 19] = clsId;
-      }
-
-      gl.viewport(0, 0, pw, ph);
-      gl.disable(gl.DEPTH_TEST);
-      gl.disable(gl.CULL_FACE);
-      gl.enable(gl.BLEND);
-      gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-      gl.clearColor(0.0, 0.0, 0.0, 0.0);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-
-      gl.useProgram(prog);
-      gl.uniform2f(st.u_vp, pw, ph);
-      gl.uniform1f(st.u_cx, cx * dpr);
-      gl.uniform1f(st.u_cy, cy * dpr);
-      gl.uniform1f(st.u_fx, fx * dpr);
-      gl.uniform1f(st.u_fy, fy * dpr);
-      gl.uniform1f(st.u_dpr, dpr);
-      gl.uniform1f(st.u_filter_inv_sq, 2.0 / (dpr * dpr));
-      gl.uniform1i(st.u_mode, mode | 0);
-      gl.uniform3f(st.u_cam_pos, camPos[0], camPos[1], camPos[2]);
-      gl.uniform3f(st.u_cam_right, eRight[0], eRight[1], eRight[2]);
-      gl.uniform3f(st.u_cam_up, eUp[0], eUp[1], eUp[2]);
-      gl.uniform3f(st.u_cam_fwd, eFwd[0], eFwd[1], eFwd[2]);
-
-      gl.bindVertexArray(vao);
-      gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
-      gl.bufferData(gl.ARRAY_BUFFER, buf.subarray(0, n * 20), gl.DYNAMIC_DRAW);
-      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
-      gl.bindVertexArray(null);
-      return st.cv;
-    }
-
-    function drawWorldSurfel3D(ctx, surf, pc, proj3D, blendRgbTex, alpha = 0.94) {
-      const xyz = surf.xyz || [0, 0, 0];
-      const nrm = surf.normal || [0, 0, 1];
-      const nx = nrm[0], ny = nrm[1], nz = nrm[2];
-      const suv = surf.sigma_uv;
-      const fallbackR = Math.max(0.015, surf.radius || 0.025);
-      const su = (suv && suv.length >= 2) ? Math.max(0.005, suv[0]) : 0.5 * fallbackR;
-      const sv = (suv && suv.length >= 2) ? Math.max(0.005, suv[1]) : 0.5 * fallbackR;
-      const r3u = 3.0 * su;
-      const r3v = 3.0 * sv;
-
-      // Orthogonal tangent frame (tu, tv) on the splat plane perpendicular to normal (nx, ny, nz)
-      let tu0 = 0.0, tu1 = 0.0, tu2 = 0.0, tun = 0.0;
-      if (surf.tangent_u && surf.tangent_u.length >= 3) {
-        const dotN = surf.tangent_u[0] * nx + surf.tangent_u[1] * ny + surf.tangent_u[2] * nz;
-        tu0 = surf.tangent_u[0] - dotN * nx;
-        tu1 = surf.tangent_u[1] - dotN * ny;
-        tu2 = surf.tangent_u[2] - dotN * nz;
-        tun = Math.hypot(tu0, tu1, tu2);
-      }
-      if (tun < 1e-4) {
-        const rxRef = Math.abs(nz) < 0.90 ? 0.0 : 1.0;
-        const ryRef = 0.0;
-        const rzRef = Math.abs(nz) < 0.90 ? 1.0 : 0.0;
-        tu0 = ryRef * nz - rzRef * ny;
-        tu1 = rzRef * nx - rxRef * nz;
-        tu2 = rxRef * ny - ryRef * nx;
-        tun = Math.hypot(tu0, tu1, tu2) || 1.0;
-      }
-      tu0 /= tun; tu1 /= tun; tu2 /= tun;
-      const t1x = tu0 * r3u, t1y = tu1 * r3u, t1z = tu2 * r3u;
-
-      let tv0 = ny * tu2 - nz * tu1;
-      let tv1 = nz * tu0 - nx * tu2;
-      let tv2 = nx * tu1 - ny * tu0;
-      const tvn = Math.hypot(tv0, tv1, tv2) || 1.0;
-      const t2x = (tv0 / tvn) * r3v, t2y = (tv1 / tvn) * r3v, t2z = (tv2 / tvn) * r3v;
-
-      const p1 = proj3D(xyz[0] + t1x, xyz[1] + t1y, xyz[2] + t1z);
-      const p2 = proj3D(xyz[0] + t2x, xyz[1] + t2y, xyz[2] + t2z);
-      let u1x = p1[0] - pc[0], u1y = p1[1] - pc[1];
-      let u2x = p2[0] - pc[0], u2y = p2[1] - pc[1];
-
-      // Prevent degenerate edge-on splats from collapsing to zero area
-      const det = u1x * u2y - u1y * u2x;
-      const u1Len = Math.hypot(u1x, u1y);
-      const u2Len = Math.hypot(u2x, u2y);
-      if (Math.abs(det) < 1.2) {
-        if (u1Len >= u2Len && u1Len > 0.4) {
-          u2x = (-u1y / u1Len) * 1.1;
-          u2y = (u1x / u1Len) * 1.1;
-        } else if (u2Len > 0.4) {
-          u1x = (u2y / u2Len) * 1.1;
-          u1y = (-u2x / u2Len) * 1.1;
-        } else {
-          u1x = 2.0; u1y = 0.0; u2x = 0.0; u2y = 2.0;
-        }
-      }
-
-      const cls = surf.cls || 'flat';
-      const zVal = surf.z_top_m !== undefined ? Math.max(xyz[2], surf.z_top_m) : xyz[2];
-      const shade = 0.72 + 0.28 * Math.max(-1.0, Math.min(1.0, 0.35 * nx - 0.35 * ny + 0.87 * Math.abs(nz)));
-      const op = Math.max(0.28, Math.min(0.97, (surf.opacity !== undefined ? surf.opacity : 0.90) * alpha));
-
-      let rC = 56, gC = 189, bC = 248, effOp = op;
-      if (blendRgbTex && surf.rgb) {
-        rC = Math.min(255, Math.round(surf.rgb[0] * shade));
-        gC = Math.min(255, Math.round(surf.rgb[1] * shade));
-        bC = Math.min(255, Math.round(surf.rgb[2] * shade));
-      } else {
-        if (cls === 'overhang') {
-          rC = 168; gC = 85; bC = 247;
-        } else if (cls === 'obstacle') {
-          if (zVal >= 0.22) { rC = 56; gC = 189; bC = 248; }
-          else { rC = 14; gC = 165; bC = 233; }
-        } else if (cls === 'step' || cls === 'ramp') {
-          rC = 56; gC = 189; bC = 248;
-        } else {
-          rC = 34; gC = 155; bC = 215;
-          effOp = op * 0.72;
-        }
-      }
-
-      ctx.save();
-      ctx.transform(u1x, u1y, u2x, u2y, pc[0], pc[1]);
-      const grad = ctx.createRadialGradient(0, 0, 0.0, 0, 0, 1.0);
-      grad.addColorStop(0.0, `rgba(${rC}, ${gC}, ${bC}, ${effOp.toFixed(3)})`);
-      grad.addColorStop(0.25, `rgba(${rC}, ${gC}, ${bC}, ${(effOp * 0.755).toFixed(3)})`);
-      grad.addColorStop(0.50, `rgba(${rC}, ${gC}, ${bC}, ${(effOp * 0.325).toFixed(3)})`);
-      grad.addColorStop(0.75, `rgba(${rC}, ${gC}, ${bC}, ${(effOp * 0.080).toFixed(3)})`);
-      grad.addColorStop(1.0, `rgba(${rC}, ${gC}, ${bC}, 0.0)`);
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.arc(0, 0, 1.0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
-
-      if (cls === 'overhang') {
-        ctx.save();
-        ctx.transform(u1x, u1y, u2x, u2y, pc[0], pc[1]);
-        ctx.beginPath();
-        ctx.arc(0, 0, 0.72, 0, Math.PI * 2);
-        ctx.restore();
-        ctx.strokeStyle = 'rgba(192, 132, 252, 0.55)';
-        ctx.lineWidth = 0.9;
-        ctx.stroke();
-      }
-    }
-
-    function renderPangolin3D(kf) {
-      const cv = document.getElementById('cv-pangolin');
-      const ctx = cv.getContext('2d');
-      const W = cv.width, H = cv.height;
-      ctx.fillStyle = '#060a14';
-      ctx.fillRect(0, 0, W, H);
-
-      const cx = W * 0.46 + pangolinPanX, cy = H * 0.64 + pangolinPanY;
-      const ca = Math.cos(orbitAz), sa = Math.sin(orbitAz);
-      const ce = Math.cos(orbitEl), se = Math.sin(orbitEl);
-      const piv = [0.45, -0.70, 0.08];
-      const eRight = [ca, -sa, 0.0];
-      const eUp = [sa * se, ca * se, ce];
-      const eFwd = [sa * ce, ca * ce, -se];
-      const camDist = 2.35 / pangolinZoom;
-      const camPos = [piv[0] - camDist * eFwd[0], piv[1] - camDist * eFwd[1], piv[2] - camDist * eFwd[2]];
-      const fPx = 360.0;
-      const camParams = { camPos, eRight, eUp, eFwd, cx, cy, fx: fPx, fy: fPx };
-
-      const proj3D = (x, y, z) => {
-        const dpX = x - camPos[0], dpY = y - camPos[1], dpZ = z - camPos[2];
-        const xc = dpX * eRight[0] + dpY * eRight[1] + dpZ * eRight[2];
-        const yc = dpX * eUp[0] + dpY * eUp[1] + dpZ * eUp[2];
-        const zc = dpX * eFwd[0] + dpY * eFwd[1] + dpZ * eFwd[2];
-        const zSafe = Math.max(0.08, zc);
-        return [cx + fPx * (xc / zSafe), cy - fPx * (yc / zSafe), zc];
-      };
-
-      // Draw 3D floor reference grid (centered around y = -0.70 m in the living room)
-      ctx.strokeStyle = 'rgba(100,116,139,0.20)';
-      ctx.lineWidth = 1;
-      for (let gx = -0.6; gx <= 1.8; gx += 0.3) {
-        const p0 = proj3D(gx, -1.6, 0), p1 = proj3D(gx, 0.2, 0);
-        ctx.beginPath(); ctx.moveTo(p0[0], p0[1]); ctx.lineTo(p1[0], p1[1]); ctx.stroke();
-      }
-      for (let gy = -1.6; gy <= 0.2; gy += 0.3) {
-        const p0 = proj3D(-0.6, gy, 0), p1 = proj3D(1.8, gy, 0);
-        ctx.beginPath(); ctx.moveTo(p0[0], p0[1]); ctx.lineTo(p1[0], p1[1]); ctx.stroke();
-      }
-
-      const blendRgbTex = document.getElementById('chk-pangolin-rgb-tex') && document.getElementById('chk-pangolin-rgb-tex').checked;
-      const gsModeEl = document.getElementById('sel-2dgs-mode');
-      const gsMode = gsModeEl ? parseInt(gsModeEl.value || '0', 10) : 0;
-      let nMap1 = 0, nMap2 = 0, nMap3 = 0;
-
-      if (kf.yolo26_flame && kf.yolo26_flame.ring_map) {
-        const yf = kf.yolo26_flame;
-        const rm = yf.ring_map;
-        const surfels = rm.world_surfels || [];
-        const map3Cells = rm.obstacle_map3_cells || rm.unresolved_cells_map3 || [];
-        nMap1 = surfels.length;
-        nMap2 = rm.dynamic_cells_25d ? rm.dynamic_cells_25d.length : 0;
-        nMap3 = map3Cells.length;
-
-        const rb = document.getElementById('lbl-ring-badge');
-        if (rb) {
-          rb.textContent = `Zoom:${pangolinZoom.toFixed(2)}x | Map1:${nMap1} splats | Map2:${nMap2} | Map3:${nMap3}`;
-        }
-
-        // Active 80x80 Ring-Buffer Bounding Box on Floor (z = 0)
-        if (rm.window_bounds_xy && rm.window_bounds_xy.length === 4) {
-          const [x0, x1, y0, y1] = rm.window_bounds_xy;
-          const c00 = proj3D(x0, y0, 0.002), c10 = proj3D(x1, y0, 0.002);
-          const c11 = proj3D(x1, y1, 0.002), c01 = proj3D(x0, y1, 0.002);
-          ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
-          ctx.lineWidth = 1.3;
-          ctx.setLineDash([4, 4]);
-          ctx.beginPath();
-          ctx.moveTo(c00[0], c00[1]); ctx.lineTo(c10[0], c10[1]);
-          ctx.lineTo(c11[0], c11[1]); ctx.lineTo(c01[0], c01[1]);
-          ctx.closePath();
-          ctx.stroke();
-          ctx.setLineDash([]);
-        }
-
-        // =========================================================================
-        // 1. MAP 1 — hbb1 RAY-SPLAT 2D GAUSSIAN SPLATTING (3-SIGMA, 0 TRIS)
-        // =========================================================================
-        let tallestSurf = null;
-        for (let i = 0; i < surfels.length; i++) {
-          const sf = surfels[i];
-          if (!sf.xyz || sf.xyz.length < 3) continue;
-          const zTop = sf.z_top_m !== undefined ? Math.max(sf.xyz[2], sf.z_top_m) : sf.xyz[2];
-          if (zTop >= 0.18 && (!tallestSurf || zTop > tallestSurf.zTop)) {
-            tallestSurf = { sf, pc: proj3D(sf.xyz[0], sf.xyz[1], sf.xyz[2]), zTop };
-          }
-        }
-        const glCanvas = render2DGSWebGL(surfels, camParams, gsMode, blendRgbTex, W, H);
-        if (glCanvas) {
-          ctx.drawImage(glCanvas, 0, 0, W, H);
-        } else {
-          const sortedSurfels = surfels.map(sf => {
-            if (!sf.xyz || sf.xyz.length < 3) return { sf, pc: null, depth: 0 };
-            const pc = proj3D(sf.xyz[0], sf.xyz[1], sf.xyz[2]);
-            return { sf, pc, depth: pc[2] };
-          }).sort((a, b) => b.depth - a.depth);
-          for (const item of sortedSurfels) {
-            if (item.pc) drawWorldSurfel3D(ctx, item.sf, item.pc, proj3D, blendRgbTex, 0.94);
-          }
-        }
-        if (tallestSurf) {
-          ctx.fillStyle = '#e0f2fe';
-          ctx.font = 'bold 9.5px monospace';
-          ctx.fillText(`🏔️ 3D Wall 2DGS z=${tallestSurf.zTop.toFixed(2)}m`, tallestSurf.pc[0] + 5, tallestSurf.pc[1] - 4);
-        }
-        // Also draw explicit 3D Cyan pillars for known static obstacles at their true physical height `lm.z_top`
-        for (const lm of BENCH.world_landmarks) {
-          const zTopLm = lm.z_top || 0.35;
-          const b = proj3D(lm.x, lm.y, 0.0), t = proj3D(lm.x, lm.y, zTopLm);
-          ctx.strokeStyle = '#38bdf8';
-          ctx.lineWidth = 3.2;
-          ctx.beginPath(); ctx.moveTo(b[0], b[1]); ctx.lineTo(t[0], t[1]); ctx.stroke();
-          ctx.fillStyle = '#0284c7';
-          ctx.beginPath(); ctx.arc(t[0], t[1], 4.2, 0, Math.PI * 2); ctx.fill();
-          ctx.strokeStyle = '#bae6fd';
-          ctx.lineWidth = 1.2;
-          ctx.stroke();
-        }
-
-        // =========================================================================
-        // 2. MAP 2 — DYNAMIC MAP (Vivid Orange-Red `#f97316`)
-        // =========================================================================
-        if (rm.dynamic_cells_25d) {
-          for (const dc of rm.dynamic_cells_25d) {
-            const cp = proj3D(dc.x, dc.y, dc.z || 0.02);
-            const isOcc = (dc.occ || 0) >= 0.25;
-            ctx.fillStyle = isOcc ? 'rgba(249, 115, 22, 0.88)' : `rgba(251, 146, 60, ${0.30 + 0.50 * (dc.risk || 0.3)})`;
-            ctx.beginPath();
-            ctx.arc(cp[0], cp[1], isOcc ? 4.2 : 2.8, 0, Math.PI * 2);
-            ctx.fill();
-          }
-        }
-        if (yf.dynamic_objects) {
-          for (const dobj of yf.dynamic_objects) {
-            const pBot = proj3D(dobj.x, dobj.y, 0.0);
-            const pTop = proj3D(dobj.x, dobj.y, Math.max(0.20, dobj.z || 0.22));
-            const pVel = proj3D(dobj.x + dobj.vx * 0.45, dobj.y + dobj.vy * 0.45, Math.max(0.20, dobj.z || 0.22));
-            ctx.strokeStyle = '#f97316';
-            ctx.lineWidth = 3.2;
-            ctx.beginPath(); ctx.moveTo(pBot[0], pBot[1]); ctx.lineTo(pTop[0], pTop[1]); ctx.stroke();
-            ctx.beginPath(); ctx.moveTo(pTop[0], pTop[1]); ctx.lineTo(pVel[0], pVel[1]); ctx.stroke();
-            ctx.fillStyle = '#f97316';
-            ctx.beginPath(); ctx.arc(pTop[0], pTop[1], 5.5, 0, Math.PI * 2); ctx.fill();
-            ctx.strokeStyle = '#ffedd5';
-            ctx.lineWidth = 1.3;
-            ctx.stroke();
-            ctx.fillStyle = '#fed7aa';
-            ctx.font = 'bold 9.5px monospace';
-            ctx.fillText(`🟧 MAP 2: HUMAN`, pTop[0] + 7, pTop[1] - 5);
-          }
-        }
-
-        // =========================================================================
-        // 3. MAP 3 — UNRESOLVED COLLISION OBSTACLE MAP (Neon Magenta `#d946ef`)
-        // =========================================================================
-        const col3 = yf.collision_state || rm.collision_state || {};
-        if (map3Cells.length > 0) {
-          for (const mc of map3Cells) {
-            const cb = proj3D(mc.x, mc.y, 0.0);
-            const ct = proj3D(mc.x, mc.y, Math.max(0.15, mc.z || 0.15));
-            ctx.strokeStyle = '#d946ef';
-            ctx.lineWidth = 3.4;
-            ctx.beginPath(); ctx.moveTo(cb[0], cb[1]); ctx.lineTo(ct[0], ct[1]); ctx.stroke();
-            ctx.fillStyle = '#e879f9';
-            ctx.beginPath(); ctx.arc(ct[0], ct[1], 5.5, 0, Math.PI * 2); ctx.fill();
-            ctx.strokeStyle = '#ffffff';
-            ctx.lineWidth = 1.4;
-            ctx.stroke();
-          }
-          const m0 = map3Cells[0];
-          const cm0 = proj3D(m0.x, m0.y, (m0.z || 0.15) + 0.05);
-          ctx.fillStyle = '#f5d0fe';
-          ctx.font = 'bold 10px monospace';
-          ctx.fillText(`🟪 MAP 3: BUMP [${col3.status || 'INSPECTING'}] (${map3Cells.length} cells)`, cm0[0] + 8, cm0[1] - 4);
-        } else if (col3.status && col3.status.startsWith('RESOLVED_') && col3.hit_xyz) {
-          const [hx, hy, hz] = col3.hit_xyz;
-          const cr = proj3D(hx, hy, (hz || 0.14) + 0.05);
-          ctx.fillStyle = col3.last_assigned_map === 'MAP2_DYNAMIC' ? '#fb923c' : '#7dd3fc';
-          ctx.font = 'bold 9.5px monospace';
-          ctx.fillText(`✅ Bump Resolved -> ${col3.last_assigned_map}`, cr[0] + 6, cr[1] - 4);
-        }
-
-        // =========================================================================
-        // 4. 3D GOAL & D* LITE PLANNED PATH (Electric Lime-Green `#22c55e`)
-        // =========================================================================
-        if (rm.planned_path_xyz && rm.planned_path_xyz.length >= 2) {
-          ctx.strokeStyle = '#22c55e';
-          ctx.lineWidth = 3.2;
-          ctx.beginPath();
-          for (let i = 0; i < rm.planned_path_xyz.length; i++) {
-            const pt = rm.planned_path_xyz[i];
-            const pp = proj3D(pt[0], pt[1], (pt[2] || 0.0) + 0.012);
-            if (i === 0) ctx.moveTo(pp[0], pp[1]); else ctx.lineTo(pp[0], pp[1]);
-          }
-          ctx.stroke();
-        }
-
-        const goalInfo = getActive3DGoalInfo(kf);
-        const [gx, gy, gz] = goalInfo.xyz;
-        const ptGoalTop = proj3D(gx, gy, Math.max(0.16, gz));
-        const ptGoalFloor = proj3D(gx, gy, 0.0);
-        // Goal vertical beacon pillar
-        ctx.strokeStyle = '#22c55e';
-        ctx.lineWidth = 2.8;
-        ctx.beginPath(); ctx.moveTo(ptGoalFloor[0], ptGoalFloor[1]); ctx.lineTo(ptGoalTop[0], ptGoalTop[1]); ctx.stroke();
-        // Floor target ring
-        ctx.strokeStyle = goalInfo.occluded ? '#fde047' : '#4ade80';
-        ctx.lineWidth = 2.0;
-        ctx.beginPath(); ctx.arc(ptGoalFloor[0], ptGoalFloor[1], 10.0, 0, Math.PI * 2); ctx.stroke();
-        // 3D Goal sphere
-        ctx.fillStyle = '#22c55e';
-        ctx.beginPath(); ctx.arc(ptGoalTop[0], ptGoalTop[1], 7.0, 0, Math.PI * 2); ctx.fill();
-        ctx.strokeStyle = goalInfo.occluded ? '#fde047' : '#ffffff';
-        ctx.lineWidth = 2.0;
-        ctx.stroke();
-        ctx.fillStyle = '#86efac';
-        ctx.font = 'bold 10px monospace';
-        ctx.fillText(`🟩 ${goalInfo.label} (${gx.toFixed(2)},${gy.toFixed(2)},${gz.toFixed(2)}m)`, ptGoalTop[0] + 9, ptGoalTop[1] - 4);
-      }
-
-      // Draw trajectories (GT White Dashed, Baseline DM-VIO Red, GP-SE(3) Green)
-      const drawTraj = (arr, col, width, dashed) => {
-        ctx.strokeStyle = col;
-        ctx.lineWidth = width;
-        ctx.setLineDash(dashed ? [3, 3] : []);
-        ctx.beginPath();
-        for (let i = 0; i <= curKf; i++) {
-          const [px, py] = proj3D(arr[i][0], arr[i][1], arr[i][2]);
-          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-        }
-        ctx.stroke();
-        ctx.setLineDash([]);
-      };
-
-      const showGt = !document.getElementById('chk-traj-gt') || document.getElementById('chk-traj-gt').checked;
-      const showBase = !document.getElementById('chk-traj-base') || document.getElementById('chk-traj-base').checked;
-      const showGp = !document.getElementById('chk-traj-gp') || document.getElementById('chk-traj-gp').checked;
-      const showGtsam = !document.getElementById('chk-traj-gtsam') || document.getElementById('chk-traj-gtsam').checked;
-      const showLoop = !document.getElementById('chk-traj-loop') || document.getElementById('chk-traj-loop').checked;
-
-      if (showGt) {
-        drawTraj(BENCH.gt_traj, '#ffffff', 2.0, true);
-      }
-      if (showBase && (viewMode === 'base' || viewMode === 'both')) {
-        drawTraj(BENCH.dmvio_only_traj, '#f87171', 2.0, false);
-      }
-      if (viewMode === 'gp' || viewMode === 'both') {
-        if (showGp) {
-          drawTraj(BENCH.dmvio_gp_traj, '#4ade80', 2.2, false);
-        }
-        if (showGtsam && BENCH.gtsam_icp_traj && BENCH.gtsam_icp_traj.length > 0) {
-          drawTraj(BENCH.gtsam_icp_traj, '#38bdf8', 2.6, false);
-        }
-        if (showLoop && BENCH.loop_closure_links && BENCH.gtsam_icp_traj) {
-          ctx.strokeStyle = '#facc15';
-          ctx.lineWidth = 2.0;
-          ctx.setLineDash([4, 3]);
-          for (const link of BENCH.loop_closure_links) {
-            const kOld = link[0], kNew = link[1];
-            if (kNew <= curKf && BENCH.gtsam_icp_traj[kOld] && BENCH.gtsam_icp_traj[kNew]) {
-              const pA = BENCH.gtsam_icp_traj[kOld], pB = BENCH.gtsam_icp_traj[kNew];
-              const qA = proj3D(pA[0], pA[1], pA[2] + 0.03);
-              const qB = proj3D(pB[0], pB[1], pB[2] + 0.03);
-              ctx.beginPath();
-              ctx.moveTo(qA[0], qA[1]);
-              ctx.lineTo(qB[0], qB[1]);
-              ctx.stroke();
-            }
-          }
-          ctx.setLineDash([]);
-        }
-      }
-
-      // Draw 3D Camera Frustum at current keyframe
-      const curPose = viewMode === 'base'
-        ? BENCH.dmvio_only_traj[curKf]
-        : ((BENCH.gtsam_icp_traj && BENCH.gtsam_icp_traj[curKf]) || BENCH.dmvio_gp_traj[curKf]);
-      const camYaw = BENCH.gt_traj[curKf][4];
-      const c0 = proj3D(curPose[0], curPose[1], curPose[2]);
-      const fLen = 0.24;
-      const cL = proj3D(curPose[0] + fLen * Math.cos(camYaw + 0.96), curPose[1] + fLen * Math.sin(camYaw + 0.96), curPose[2] + 0.05);
-      const cR = proj3D(curPose[0] + fLen * Math.cos(camYaw - 0.96), curPose[1] + fLen * Math.sin(camYaw - 0.96), curPose[2] + 0.05);
-      ctx.strokeStyle = '#f8fafc';
-      ctx.lineWidth = 1.8;
-      ctx.beginPath();
-      ctx.moveTo(c0[0], c0[1]); ctx.lineTo(cL[0], cL[1]);
-      ctx.lineTo(cR[0], cR[1]); ctx.closePath();
-      ctx.stroke();
-
-      // Draw crisp on-canvas HUD Legend Box in top-left corner so user always knows what every color means
-      ctx.fillStyle = 'rgba(6, 10, 20, 0.86)';
-      ctx.strokeStyle = 'rgba(100, 116, 139, 0.55)';
-      ctx.lineWidth = 1.0;
-      ctx.fillRect(8, 8, 218, 68);
-      ctx.strokeRect(8, 8, 218, 68);
-      const legItems = [
-        ['#38bdf8', `MAP 1 (Truncated 2DGS): ${nMap1} splats (0 tris)`],
-        ['#f97316', `MAP 2 (Dynamic Human): ${nMap2} cells`],
-        ['#d946ef', `MAP 3 (Bump Obstacle): ${nMap3} cells`],
-        ['#22c55e', `3D GOAL & D* LITE PATH`]
-      ];
-      legItems.forEach(([col, txt], i) => {
-        const ly = 21 + i * 15;
-        ctx.fillStyle = col;
-        ctx.fillRect(14, ly - 8, 9, 9);
-        ctx.fillStyle = '#e2e8f0';
-        ctx.font = 'bold 9.5px monospace';
-        ctx.fillText(txt, 28, ly);
-      });
-    }
-
-    function renderDStarMapPanel(kf) {
-      const cv = document.getElementById('cv-dstar-map');
-      if (!cv) return;
-      const ctx = cv.getContext('2d');
-      const W = cv.width, H = cv.height;
-      ctx.fillStyle = '#060a14';
-      ctx.fillRect(0, 0, W, H);
-
-      const yf = kf.yolo26_flame || {};
-      const rm = yf.ring_map || {};
-      const wb = rm.window_bounds_xy || [-0.6, 1.8, -1.2, 1.2];
-      const xMin = wb[0], xMax = wb[1], yMin = wb[2], yMax = wb[3];
-      const padL = 34, padR = 12, padT = 14, padB = 24;
-      const plotW = W - padL - padR, plotH = H - padT - padB;
-      const spanX = Math.max(0.5, xMax - xMin), spanY = Math.max(0.5, yMax - yMin);
-
-      // Save transform on canvas for interactive click-to-set-waypoint
-      cv._mapBounds = { xMin, xMax, yMin, yMax, padL, padT, plotW, plotH };
-
-      const w2p = (xw, yw) => [
-        padL + ((xw - xMin) / spanX) * plotW,
-        padT + (1.0 - (yw - yMin) / spanY) * plotH
-      ];
-      const cellPxW = (0.03 / spanX) * plotW;
-      const cellPxH = (0.03 / spanY) * plotH;
-
-      // 1. Background metric grid & meter tick labels
-      ctx.fillStyle = '#070d19';
-      ctx.fillRect(padL, padT, plotW, plotH);
-      ctx.strokeStyle = 'rgba(51, 65, 85, 0.45)';
-      ctx.lineWidth = 0.8;
-      ctx.fillStyle = '#64748b';
-      ctx.font = '9px monospace';
-      for (let gx = Math.ceil(xMin * 2) / 2; gx <= xMax; gx += 0.5) {
-        const [px] = w2p(gx, 0);
-        ctx.beginPath(); ctx.moveTo(px, padT); ctx.lineTo(px, padT + plotH); ctx.stroke();
-        ctx.fillText(`${gx.toFixed(1)}m`, px - 12, H - 7);
-      }
-      for (let gy = Math.ceil(yMin * 2) / 2; gy <= yMax; gy += 0.5) {
-        const [, py] = w2p(0, gy);
-        ctx.beginPath(); ctx.moveTo(padL, py); ctx.lineTo(padL + plotW, py); ctx.stroke();
-        ctx.fillText(`${gy >= 0 ? '+' : ''}${gy.toFixed(1)}`, 3, py + 3);
-      }
-
-      // 2. MAP 1 (Static Map `#38bdf8` Cyan) + C-Space Robot Width Inflation Halo (`r_hard = 0.08m`, `r_soft = 0.14m`)
-      const rHardPx = (0.08 / spanX) * plotW;
-      const rSoftPx = (0.14 / spanX) * plotW;
-      if (rm.cells) {
-        // First pass: draw translucent C-Space Width Inflation Halos around static & 3D overhang obstacle cells
-        for (const c of rm.cells) {
-          const isOverhang = c.cls === 'overhang' || c.overhang === 'HEAD_COLLISION_WALL';
-          if (c.cls === 'obstacle' || isOverhang) {
-            const [px, py] = w2p(c.x, c.y);
-            ctx.fillStyle = isOverhang ? 'rgba(168, 85, 247, 0.12)' : 'rgba(14, 165, 233, 0.08)';
-            ctx.beginPath(); ctx.arc(px, py, rSoftPx, 0, Math.PI * 2); ctx.fill();
-            ctx.fillStyle = isOverhang ? 'rgba(192, 132, 252, 0.24)' : 'rgba(56, 189, 248, 0.16)';
-            ctx.beginPath(); ctx.arc(px, py, rHardPx, 0, Math.PI * 2); ctx.fill();
-          }
-        }
-        // Second pass: draw Map 1 cells + Vertically High 3D Obstacles + Overhang Head-Collision cells
-        for (const c of rm.cells) {
-          const [px, py] = w2p(c.x, c.y);
-          const zVal = c.z_obs_max !== null && c.z_obs_max !== undefined ? c.z_obs_max : (c.z || 0.0);
-          if (c.cls === 'overhang' || c.overhang === 'HEAD_COLLISION_WALL') {
-            ctx.fillStyle = '#a855f7';
-            ctx.strokeStyle = '#f3e8ff';
-            ctx.lineWidth = 1.1;
-            ctx.fillRect(px - cellPxW * 0.65, py - cellPxH * 0.65, cellPxW * 1.3, cellPxH * 1.3);
-            ctx.strokeRect(px - cellPxW * 0.65, py - cellPxH * 0.65, cellPxW * 1.3, cellPxH * 1.3);
-          } else if (c.cls === 'obstacle') {
-            ctx.fillStyle = zVal >= 0.22 ? '#38bdf8' : '#0ea5e9';
-            ctx.fillRect(px - cellPxW * 0.65, py - cellPxH * 0.65, cellPxW * 1.3, cellPxH * 1.3);
-            if (zVal >= 0.22) {
-              ctx.strokeStyle = '#e0f2fe';
-              ctx.lineWidth = 1.0;
-              ctx.strokeRect(px - cellPxW * 0.65, py - cellPxH * 0.65, cellPxW * 1.3, cellPxH * 1.3);
-            }
-          } else if (c.cls === 'step' || c.cls === 'ramp') {
-            ctx.fillStyle = 'rgba(56, 189, 248, 0.55)';
-            ctx.fillRect(px - cellPxW * 0.5, py - cellPxH * 0.5, cellPxW, cellPxH);
-          } else {
-            ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
-            ctx.fillRect(px - cellPxW * 0.45, py - cellPxH * 0.45, cellPxW * 0.9, cellPxH * 0.9);
-          }
-        }
-      }
-      // Also highlight static bollard / arena landmarks in Map 1 Cyan with C-Space radius ring
-      for (const lm of BENCH.world_landmarks) {
-        const [lx, ly] = w2p(lm.x, lm.y);
-        ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
-        ctx.lineWidth = 1.2;
-        ctx.setLineDash([3, 3]);
-        ctx.beginPath(); ctx.arc(lx, ly, rHardPx, 0, Math.PI * 2); ctx.stroke();
-        ctx.setLineDash([]);
-        ctx.fillStyle = '#38bdf8';
-        ctx.beginPath(); ctx.arc(lx, ly, 4.5, 0, Math.PI * 2); ctx.fill();
-      }
-
-      // 3. MAP 2 (Dynamic Human Occupancy & 0.80s Velocity Risk Cone `#f97316` Orange-Red)
-      if (rm.dynamic_cells_25d) {
-        for (const dc of rm.dynamic_cells_25d) {
-          const [px, py] = w2p(dc.x, dc.y);
-          const isOcc = (dc.occ || 0) >= 0.25;
-          ctx.fillStyle = isOcc
-            ? `rgba(249, 115, 22, ${Math.min(1.0, 0.70 + 0.30 * (dc.occ || 0.5))})`
-            : `rgba(251, 146, 60, ${Math.min(0.85, 0.25 + 0.55 * (dc.risk || 0.3))})`;
-          const sz = isOcc ? cellPxW * 1.35 : cellPxW * 1.05;
-          ctx.fillRect(px - sz * 0.5, py - sz * 0.5, sz, sz);
-        }
-      }
-      if (yf.dynamic_objects) {
-        for (const dobj of yf.dynamic_objects) {
-          const [ox, oy] = w2p(dobj.x, dobj.y);
-          const [ox2, oy2] = w2p(dobj.x + dobj.vx * 0.65, dobj.y + dobj.vy * 0.65);
-          ctx.strokeStyle = '#f97316';
-          ctx.lineWidth = 2.2;
-          ctx.beginPath(); ctx.moveTo(ox, oy); ctx.lineTo(ox2, oy2); ctx.stroke();
-          ctx.fillStyle = '#f97316';
-          ctx.beginPath(); ctx.arc(ox, oy, 4.8, 0, Math.PI * 2); ctx.fill();
-        }
-      }
-
-      // 4. MAP 3 (Unresolved Body-Collision Obstacle Map `#d946ef` Neon Magenta + C-Space Halo)
-      const map3CellsD = rm.obstacle_map3_cells || rm.unresolved_cells_map3 || [];
-      const colD = yf.collision_state || rm.collision_state || {};
-      if (map3CellsD.length > 0) {
-        for (const mc of map3CellsD) {
-          const [px, py] = w2p(mc.x, mc.y);
-          ctx.fillStyle = 'rgba(217, 70, 239, 0.12)';
-          ctx.beginPath(); ctx.arc(px, py, rSoftPx, 0, Math.PI * 2); ctx.fill();
-          ctx.fillStyle = 'rgba(232, 121, 249, 0.22)';
-          ctx.beginPath(); ctx.arc(px, py, rHardPx, 0, Math.PI * 2); ctx.fill();
-        }
-        for (const mc of map3CellsD) {
-          const [px, py] = w2p(mc.x, mc.y);
-          ctx.fillStyle = '#d946ef';
-          ctx.strokeStyle = '#fdf4ff';
-          ctx.lineWidth = 1.4;
-          ctx.fillRect(px - 4.8, py - 4.8, 9.6, 9.6);
-          ctx.strokeRect(px - 4.8, py - 4.8, 9.6, 9.6);
-        }
-        const m0 = map3CellsD[0];
-        const [mx0, my0] = w2p(m0.x, m0.y);
-        ctx.strokeStyle = '#e879f9';
-        ctx.lineWidth = 2.0;
-        ctx.beginPath(); ctx.arc(mx0, my0, 15, 0, Math.PI * 2); ctx.stroke();
-        ctx.fillStyle = '#f5d0fe';
-        ctx.font = 'bold 9.5px monospace';
-        ctx.fillText(`🟪 MAP 3 [${colD.status || 'BUMP'}] (${map3CellsD.length})`, Math.min(W - 140, mx0 + 14), Math.max(padT + 12, my0 - 6));
-      } else if (colD.status && colD.status.startsWith('RESOLVED_') && colD.hit_xyz) {
-        const [mx0, my0] = w2p(colD.hit_xyz[0], colD.hit_xyz[1]);
-        ctx.strokeStyle = colD.last_assigned_map === 'MAP2_DYNAMIC' ? '#f97316' : '#38bdf8';
-        ctx.lineWidth = 1.8;
-        ctx.setLineDash([3, 2]);
-        ctx.beginPath(); ctx.arc(mx0, my0, 12, 0, Math.PI * 2); ctx.stroke();
-        ctx.setLineDash([]);
-        ctx.fillStyle = colD.last_assigned_map === 'MAP2_DYNAMIC' ? '#fed7aa' : '#bae6fd';
-        ctx.font = 'bold 9px monospace';
-        ctx.fillText(`✅ Bump->${colD.last_assigned_map}`, Math.min(W - 130, mx0 + 12), Math.max(padT + 12, my0 - 4));
-      }
-
-      // 5. Incremental D* Lite Shortest Path (`planned_path_xyz`) + Waypoint Nodes + 3D Goal (`#22c55e` Lime-Green)
-      const curPose = viewMode === 'base'
-        ? BENCH.dmvio_only_traj[curKf]
-        : ((BENCH.gtsam_icp_traj && BENCH.gtsam_icp_traj[curKf]) || BENCH.dmvio_gp_traj[curKf]);
-      const duckX = curPose[0], duckY = curPose[1], duckYaw = curPose[3];
-      const [dxPx, dyPx] = w2p(duckX, duckY);
-
-      // Draw Camera FOV Sector from Microduck
-      const camYaw = BENCH.gt_traj[curKf][4];
-      const [fovL_x, fovL_y] = w2p(duckX + 0.55 * Math.cos(camYaw + 0.85), duckY + 0.55 * Math.sin(camYaw + 0.85));
-      const [fovR_x, fovR_y] = w2p(duckX + 0.55 * Math.cos(camYaw - 0.85), duckY + 0.55 * Math.sin(camYaw - 0.85));
-      ctx.fillStyle = 'rgba(248, 250, 252, 0.06)';
-      ctx.strokeStyle = 'rgba(248, 250, 252, 0.28)';
-      ctx.lineWidth = 1.0;
-      ctx.beginPath();
-      ctx.moveTo(dxPx, dyPx); ctx.lineTo(fovL_x, fovL_y); ctx.lineTo(fovR_x, fovR_y); ctx.closePath();
-      ctx.fill(); ctx.stroke();
-
-      if (rm.planned_path_xyz && rm.planned_path_xyz.length >= 2) {
-        ctx.strokeStyle = '#22c55e';
-        ctx.lineWidth = 3.0;
-        ctx.beginPath();
-        for (let i = 0; i < rm.planned_path_xyz.length; i++) {
-          const pt = rm.planned_path_xyz[i];
-          const [px, py] = w2p(pt[0], pt[1]);
-          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-        }
-        ctx.stroke();
-        // Draw D* Lite path nodes
-        for (let i = 1; i < rm.planned_path_xyz.length - 1; i++) {
-          const pt = rm.planned_path_xyz[i];
-          const [px, py] = w2p(pt[0], pt[1]);
-          ctx.fillStyle = '#86efac';
-          ctx.beginPath(); ctx.arc(px, py, 2.3, 0, Math.PI * 2); ctx.fill();
-        }
-      }
-
-      // Draw 3D Goal Beacon on D* Lite Grid
-      const goalInfo = getActive3DGoalInfo(kf);
-      const [gx, gy, gz] = goalInfo.xyz;
-      const [gxPx, gyPx] = w2p(gx, gy);
-      ctx.strokeStyle = goalInfo.occluded ? '#fde047' : '#22c55e';
-      ctx.lineWidth = 2.2;
-      ctx.beginPath(); ctx.arc(gxPx, gyPx, 9.5, 0, Math.PI * 2); ctx.stroke();
-      ctx.fillStyle = '#22c55e';
-      ctx.beginPath(); ctx.arc(gxPx, gyPx, 5.2, 0, Math.PI * 2); ctx.fill();
-      ctx.fillStyle = '#86efac';
-      ctx.font = 'bold 9.5px monospace';
-      ctx.fillText(`🎯 (${gx.toFixed(2)},${gy.toFixed(2)})`, Math.min(W - 95, gxPx + 10), Math.max(padT + 12, gyPx - 4));
-
-      // Draw Microduck Start Pose (`s_start`) + Physical 16 cm Width Footprint Circle (`r = 0.08m`)
-      ctx.strokeStyle = '#f8fafc';
-      ctx.lineWidth = 1.6;
-      ctx.beginPath(); ctx.arc(dxPx, dyPx, rHardPx, 0, Math.PI * 2); ctx.stroke();
-      ctx.fillStyle = '#38bdf8';
-      ctx.beginPath(); ctx.arc(dxPx, dyPx, 4.5, 0, Math.PI * 2); ctx.fill();
-      // Heading arrow
-      const [hxPx, hyPx] = w2p(duckX + 0.14 * Math.cos(duckYaw), duckY + 0.14 * Math.sin(duckYaw));
-      ctx.strokeStyle = '#fde047';
-      ctx.lineWidth = 2.2;
-      ctx.beginPath(); ctx.moveTo(dxPx, dyPx); ctx.lineTo(hxPx, hyPx); ctx.stroke();
-
-      ctx.strokeStyle = '#22c55e';
-      ctx.lineWidth = 1.3;
-      ctx.strokeRect(padL, padT, plotW, plotH);
-
-      // Update D* Lite badges
-      const db = document.getElementById('dstar-plan-badge');
-      if (db) {
-        db.textContent = `D* Lite: ${rm.plan_ms || 0}ms | Cost: ${rm.path_cost || 0}m | w=${rm.robot_width_m || 0.16}m`;
-      }
-      const dtel = document.getElementById('lbl-dstar-telemetry');
-      if (dtel) {
-        dtel.innerHTML = `<span>🦆 Start:(${duckX.toFixed(2)},${duckY.toFixed(2)}) → 🎯 Goal:(${gx.toFixed(2)},${gy.toFixed(2)})</span><span style="color:#fde047;">Exp:${rm.dstar_expansions || 0} | C-Space:${rm.n_cspace_inflated || 0} cells</span>`;
-      }
-    }
-
-    function turboRgbCss(norm01, alpha = 1.0) {
-      const x = Math.max(0.0, Math.min(1.0, norm01));
-      const r = Math.round(Math.max(0.0, Math.min(1.0, 1.5 - Math.abs(4.0 * x - 3.0))) * 255);
-      const g = Math.round(Math.max(0.0, Math.min(1.0, 1.5 - Math.abs(4.0 * x - 2.0))) * 255);
-      const b = Math.round(Math.max(0.0, Math.min(1.0, 1.5 - Math.abs(4.0 * x - 1.0))) * 255);
-      return `rgba(${r},${g},${b},${alpha})`;
-    }
-
-    function renderDepthWindow(kf) {
-      const cv = document.getElementById('cv-win-depth');
-      if (!cv) return;
-      const ctx = cv.getContext('2d');
-      const W = cv.width, H = cv.height;
-      ctx.fillStyle = '#060a14';
-      ctx.fillRect(0, 0, W, H);
-      const yf = kf.yolo26_flame;
-      if (!yf) return;
-      const rm = yf.ring_map || {};
-      const dfd = yf.dfd_state || yf.dfd_2step || {};
-      const dfdBadge = dfd.active ? ` | DfD:ON (${dfd.doubt_reason})` : ' | DfD:Standby';
-
-      document.getElementById('win-depth-badge').textContent =
-        `Head1 q:[${yf.lut_min_q}..${yf.lut_max_q}] α=${yf.alpha} β=${yf.beta}${dfdBadge} | ${yf.infer_ms || 0}ms`;
-
-      const img = getReadyImg(cleanImgs, curKf, 'clean');
-      const paneW = 202, paneH = 222, topY = 8;
-
-      // =========================================================================
-      // PANE 1A (x=6, y=8): Head 1 (`yolo26n-depth.pt`) 16x12 Log-Depth LUT `q_u8` & Metric Depth `d_m`
-      // =========================================================================
-      if (img) {
-        ctx.drawImage(img, 6, topY, paneW, paneH);
-      }
-      const nRowsD = (yf.depth_grid_m && yf.depth_grid_m.length) ? yf.depth_grid_m.length : 12;
-      const nColsD = (yf.depth_grid_m && yf.depth_grid_m[0]) ? yf.depth_grid_m[0].length : 16;
-      const cw = paneW / nColsD, ch = paneH / nRowsD;
-      const isHiResD = nRowsD >= 30;
-      const rStepLbl = isHiResD ? 15 : 2;
-      const cStepLbl = isHiResD ? 20 : 3;
-      if (yf.depth_grid_m) {
-        for (let r = 0; r < nRowsD; r++) {
-          for (let c = 0; c < nColsD; c++) {
-            const d_m = yf.depth_grid_m[r][c];
-            const rho = 1.0 / Math.max(0.20, d_m);
-            const norm = (rho - 0.35) / 3.80;
-            const bx = 6 + c * cw, by = topY + r * ch;
-            ctx.fillStyle = turboRgbCss(norm, 0.68);
-            ctx.fillRect(bx, by, cw + (isHiResD ? 0.45 : 0.0), ch + (isHiResD ? 0.45 : 0.0));
-            if (!isHiResD) {
-              ctx.strokeStyle = 'rgba(15,23,42,0.55)';
-              ctx.lineWidth = 0.7;
-              ctx.strokeRect(bx, by, cw, ch);
-            }
-          }
-        }
-        for (let r = Math.floor(rStepLbl / 2); r < nRowsD; r += rStepLbl) {
-          for (let c = Math.floor(cStepLbl / 2); c < nColsD; c += cStepLbl) {
-            const d_m = yf.depth_grid_m[r][c];
-            const bx = 6 + c * cw, by = topY + r * ch;
-            ctx.fillStyle = 'rgba(15,23,42,0.72)';
-            ctx.fillRect(bx - 1, by - 1, 24, 10);
-            ctx.fillStyle = '#ffffff';
-            ctx.font = 'bold 7.5px monospace';
-            ctx.fillText(`${d_m.toFixed(1)}m`, bx + 1, by + 7);
-          }
-        }
-      }
-      ctx.strokeStyle = '#38bdf8';
-      ctx.lineWidth = 1.3;
-      ctx.strokeRect(6, topY, paneW, paneH);
-      ctx.fillStyle = '#bae6fd';
-      ctx.font = 'bold 9.5px monospace';
-      ctx.fillText(`1A. Head 1: ${nColsD}×${nRowsD} Log-Depth LUT (α=${yf.alpha})`, 8, H - 9);
-
-      // =========================================================================
-      // PANE 1B (x=216, y=8): Standalone Step 2 (`2-Step Thin-Lens DfD`) Near/Far Focus Pair + DfD Depth Grid
-      // =========================================================================
-      const rx0 = 216;
-      ctx.fillStyle = '#070d19';
-      ctx.fillRect(rx0, topY, paneW, paneH);
-
-      // Top 72px of Pane 1B: Side-by-Side Step 1 Near-Focus (0.35m) & Step 2 Far-Focus (1.10m) Camera Images
-      const imNear = getB64ImgCached(dfd.img_near_b64, 'dfdNear') || img;
-      const imFar = getB64ImgCached(dfd.img_far_b64, 'dfdFar') || img;
-      const subImgW = 96, subImgH = 58, subImgY = topY + 13;
-      if (imNear) {
-        ctx.drawImage(imNear, rx0 + 3, subImgY, subImgW, subImgH);
-      }
-      if (imFar) {
-        ctx.drawImage(imFar, rx0 + 103, subImgY, subImgW, subImgH);
-      }
-      ctx.strokeStyle = dfd.active ? '#38bdf8' : '#475569';
-      ctx.lineWidth = 1.1;
-      ctx.strokeRect(rx0 + 3, subImgY, subImgW, subImgH);
-      ctx.strokeStyle = dfd.active ? '#4ade80' : '#475569';
-      ctx.strokeRect(rx0 + 103, subImgY, subImgW, subImgH);
-      ctx.fillStyle = '#7dd3fc';
-      ctx.font = 'bold 7.5px monospace';
-      ctx.fillText(`Near d=0.35m (${dfd.mean_coc_near_px || 0}px)`, rx0 + 4, topY + 10);
-      ctx.fillStyle = '#86efac';
-      ctx.fillText(`Far d=1.10m (${dfd.mean_coc_far_px || 0}px)`, rx0 + 103, topY + 10);
-
-      // Middle 98px of Pane 1B: Standalone DfD Metric Depth Grid + Per-Cell A/B Error Delta (`delta_err_cm_grid`)
-      const gridTopY = topY + 74, gridH1B = 98;
-      const dfdDepthGrid = (dfd.dfd_depth_grid_m && dfd.dfd_depth_grid_m.length) ? dfd.dfd_depth_grid_m : yf.depth_grid_m;
-      const deltaGrid = (dfd.delta_err_cm_grid && dfd.delta_err_cm_grid.length) ? dfd.delta_err_cm_grid : null;
-      const validGrid = (dfd.dfd_valid_grid && dfd.dfd_valid_grid.length) ? dfd.dfd_valid_grid : null;
-      const dRows = (dfdDepthGrid && dfdDepthGrid.length) ? dfdDepthGrid.length : 12;
-      const dCols = (dfdDepthGrid && dfdDepthGrid[0]) ? dfdDepthGrid[0].length : 16;
-      const dcw = paneW / dCols, dch = gridH1B / dRows;
-      if (dfdDepthGrid) {
-        for (let r = 0; r < dRows; r++) {
-          for (let c = 0; c < dCols; c++) {
-            const dVal = dfdDepthGrid[r][c];
-            const isValidCell = validGrid && validGrid[r] ? (validGrid[r][c] === 1) : true;
-            const deltaCm = (deltaGrid && deltaGrid[r]) ? deltaGrid[r][c] : 0.0;
-            const rhoDfd = 1.0 / Math.max(0.20, dVal);
-            const norm = (rhoDfd - 0.35) / 3.80;
-            const bx = rx0 + c * dcw, by = gridTopY + r * dch;
-            ctx.fillStyle = (dfd.active && isValidCell) ? turboRgbCss(norm, 0.90) : turboRgbCss(norm, 0.28);
-            ctx.fillRect(bx, by, dcw, dch);
-            if (deltaCm > 0.5) {
-              ctx.strokeStyle = 'rgba(74, 222, 128, 0.85)';
-              ctx.lineWidth = 1.0;
-            } else if (deltaCm < -0.5) {
-              ctx.strokeStyle = 'rgba(248, 113, 113, 0.90)';
-              ctx.lineWidth = 1.0;
-            } else {
-              ctx.strokeStyle = 'rgba(15,23,42,0.55)';
-              ctx.lineWidth = 0.6;
-            }
-            ctx.strokeRect(bx, by, dcw, dch);
-            if (r % 2 === 1 && c % 4 === 1) {
-              ctx.fillStyle = isValidCell ? '#ffffff' : '#94a3b8';
-              ctx.font = 'bold 6.5px monospace';
-              ctx.fillText(`${dVal.toFixed(1)}m`, bx + 1, by + 7);
-            }
-          }
-        }
-      }
-      // Bottom 48px of Pane 1B: Live A/B DfD Diagnostic & Telemetry Box (Shows Helping vs Detrimental in cm!)
-      const hudY = topY + paneH - 48;
-      const gainCm = (dfd.net_gain_cm !== undefined) ? dfd.net_gain_cm : 0.0;
-      const verdict = dfd.verdict || (gainCm >= 0.25 ? 'HELPING' : (gainCm <= -0.25 ? 'DETRIMENTAL' : 'NEUTRAL'));
-      const vCol = verdict === 'HELPING' ? '#4ade80' : (verdict === 'DETRIMENTAL' ? '#f87171' : '#fde047');
-      ctx.fillStyle = dfd.active ? 'rgba(8, 47, 73, 0.95)' : 'rgba(15, 23, 42, 0.95)';
-      ctx.fillRect(rx0 + 2, hudY, paneW - 4, 46);
-      ctx.fillStyle = vCol;
-      ctx.font = 'bold 8.5px monospace';
-      const signStr = gainCm >= 0 ? `+${gainCm.toFixed(1)}cm` : `${gainCm.toFixed(1)}cm`;
-      ctx.fillText(`${dfd.active ? '🟢 DfD ON' : '⚪ DfD OFF'} | ${verdict} (${signStr}) [Key V]`, rx0 + 5, hudY + 11);
-      ctx.fillStyle = '#e2e8f0';
-      ctx.font = '8px monospace';
-      ctx.fillText(`MAE: LUT ${(dfd.lut_mae_cm || 0).toFixed(1)}cm -> Fused ${(dfd.dfd_fused_mae_cm || 0).toFixed(1)}cm`, rx0 + 5, hudY + 23);
-      ctx.fillStyle = '#38bdf8';
-      ctx.fillText(`Cells +Help:${dfd.n_helped_cells || 0} | -Hurt:${dfd.n_hurt_cells || 0} | Gated:${dfd.n_gated_out_cells || 0}`, rx0 + 5, hudY + 34);
-      ctx.fillStyle = '#fde047';
-      ctx.fillText(`3-Gate [0.35..1.08m, r=5..8] | α=${yf.alpha} β=${yf.beta}`, rx0 + 5, hudY + 44);
-
-      ctx.strokeStyle = dfd.active ? '#4ade80' : '#38bdf8';
-      ctx.lineWidth = 1.3;
-      ctx.strokeRect(rx0, topY, paneW, paneH);
-      ctx.fillStyle = '#86efac';
-      ctx.font = 'bold 9.5px monospace';
-      ctx.fillText('1B. Step 2: 2-Step Thin-Lens DfD (Near/Far)', rx0 + 2, H - 9);
-
-      // =========================================================================
-      // PANE 1C (x=426, y=8, w=208): Step 3 Camera-Projected 3D Mesh w/ Sub-Divided `2x2` RGB Texture Swatches
-      // =========================================================================
-      const mx0 = 426, mw = 208, mh = paneH;
-      ctx.fillStyle = '#070c16';
-      ctx.fillRect(mx0, topY, mw, mh);
-      if (img && img.complete) {
-        ctx.globalAlpha = 0.22;
-        ctx.drawImage(img, mx0, topY, mw, mh);
-        ctx.globalAlpha = 1.0;
-      }
-      const sx = mw / 160.0, sy = mh / 120.0;
-      let glCamRendered = false;
-      if (kf.cam_xpos && kf.cam_xmat && rm.world_surfels && rm.world_surfels.length > 0) {
-        const m = kf.cam_xmat;
-        const cam1C = {
-          camPos: kf.cam_xpos,
-          eRight: [m[0], m[3], m[6]],
-          eUp: [m[1], m[4], m[7]],
-          eFwd: [-m[2], -m[5], -m[8]],
-          cx: 80.0 * sx,
-          cy: 60.0 * sy,
-          fx: (kf.fx_160 || 138.5) * sx,
-          fy: (kf.fy_160 || 138.5) * sy,
-        };
-        const gl1c = render2DGSWebGL(rm.world_surfels, cam1C, 0, true, mw, mh);
-        if (gl1c) {
-          ctx.save();
-          ctx.beginPath();
-          ctx.rect(mx0, topY, mw, mh);
-          ctx.clip();
-          ctx.drawImage(gl1c, mx0, topY, mw, mh);
-          ctx.restore();
-          glCamRendered = true;
-        }
-      }
-      if (!glCamRendered && yf.cam_surfels && yf.cam_surfels.length > 0) {
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(mx0, topY, mw, mh);
-        ctx.clip();
-        for (const cs of yf.cam_surfels) {
-          const uv = cs.uv;
-          if (!uv || uv.length < 2) continue;
-          const cx_s = mx0 + uv[0] * sx;
-          const cy_s = topY + uv[1] * sy;
-          const rx = Math.max(1.5, (cs.rx_px || 3.0) * sx);
-          const ry = Math.max(1.0, (cs.ry_px || 2.0) * sy);
-          const rot = cs.rot_rad || 0.0;
-          const rgb = cs.rgb || [56, 189, 248];
-          const op = Math.max(0.30, Math.min(0.96, cs.opacity !== undefined ? cs.opacity : 0.90));
-          ctx.save();
-          ctx.translate(cx_s, cy_s);
-          ctx.rotate(rot);
-          ctx.scale(rx, ry);
-          const grad = ctx.createRadialGradient(0, 0, 0.0, 0, 0, 1.0);
-          grad.addColorStop(0.0, `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${op.toFixed(3)})`);
-          grad.addColorStop(0.25, `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${(op * 0.755).toFixed(3)})`);
-          grad.addColorStop(0.50, `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${(op * 0.325).toFixed(3)})`);
-          grad.addColorStop(0.75, `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${(op * 0.080).toFixed(3)})`);
-          grad.addColorStop(1.0, `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, 0.0)`);
-          ctx.fillStyle = grad;
-          ctx.beginPath();
-          ctx.arc(0, 0, 1.0, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.restore();
-          if (cs.cls === 'overhang') {
-            ctx.strokeStyle = 'rgba(192, 132, 252, 0.65)';
-            ctx.lineWidth = 0.9;
-            ctx.beginPath();
-            ctx.ellipse(cx_s, cy_s, rx, ry, rot, 0, Math.PI * 2);
-            ctx.stroke();
-          }
-        }
-        ctx.restore();
-      }
-      if (rm.planned_path_uv && rm.planned_path_uv.length >= 2) {
-        ctx.strokeStyle = '#22c55e';
-        ctx.lineWidth = 2.6;
-        ctx.beginPath();
-        for (let i = 0; i < rm.planned_path_uv.length; i++) {
-          const ux = mx0 + rm.planned_path_uv[i][0] * sx, uy = topY + rm.planned_path_uv[i][1] * sy;
-          if (i === 0) ctx.moveTo(ux, uy); else ctx.lineTo(ux, uy);
-        }
-        ctx.stroke();
-      }
-      ctx.strokeStyle = '#38bdf8';
-      ctx.lineWidth = 1.3;
-      ctx.strokeRect(mx0, topY, mw, mh);
-      ctx.fillStyle = '#38bdf8';
-      ctx.font = 'bold 9.5px monospace';
-      ctx.fillText('1C. Step 3: hbb1 Ray-Splat 2DGS (3σ, 0 Tris)', mx0 + 2, H - 9);
-    }
-
-    function renderSemanticWindow(kf) {
-      const cv = document.getElementById('cv-win-sem');
-      if (!cv) return;
-      const ctx = cv.getContext('2d');
-      const W = cv.width, H = cv.height;
-      ctx.fillStyle = '#060a14';
-      ctx.fillRect(0, 0, W, H);
-      const yf = kf.yolo26_flame;
-      if (!yf) return;
-      const rm = yf.ring_map || {};
-      const imp = yf.imprint_state || rm.imprint_state || {};
-      const poseH3 = yf.pose_head3 || yf.pose_result || {};
-      const atag = yf.ankle_tag || rm.ankle_tag || {};
-      const nInst = yf.person_instances ? yf.person_instances.length : 0;
-
-      document.getElementById('win-sem-badge').textContent =
-        `Seg:STATIC=${yf.n_static_mb}|DYN=${yf.n_dynamic_mb} | Persons=${nInst} | Pose:${poseH3.pose_name || 'INACTIVE'}`;
-
-      const img = getReadyImg(cleanImgs, curKf, 'clean');
-      const paneW = 202, paneH = 222, topY = 8;
-      const nRowsS = (yf.sem_tag_grid && yf.sem_tag_grid.length) ? yf.sem_tag_grid.length : 12;
-      const nColsS = (yf.sem_tag_grid && yf.sem_tag_grid[0]) ? yf.sem_tag_grid[0].length : 16;
-      const cw = paneW / nColsS, ch = paneH / nRowsS;
-
-      // =========================================================================
-      // PANE 2A (x=6, y=8): Head 2 (`yolo26n-seg.pt`) Person Instance Masks + Boxes + VC4 Flow
-      // =========================================================================
-      if (img) {
-        ctx.drawImage(img, 6, topY, paneW, paneH);
-      }
-      const isHiResS = nRowsS >= 30;
-      if (yf.sem_tag_grid) {
-        for (let r = 0; r < nRowsS; r++) {
-          for (let c = 0; c < nColsS; c++) {
-            const isDyn = yf.sem_tag_grid[r][c] === 1;
-            const bx = 6 + c * cw, by = topY + r * ch;
-            ctx.fillStyle = isDyn ? 'rgba(249, 115, 22, 0.58)' : 'rgba(56, 189, 248, 0.14)';
-            ctx.fillRect(bx, by, cw + (isHiResS ? 0.45 : 0.0), ch + (isHiResS ? 0.45 : 0.0));
-            if (isDyn && !isHiResS) {
-              ctx.strokeStyle = '#fb923c';
-              ctx.lineWidth = 1.2;
-              ctx.strokeRect(bx, by, cw, ch);
-            }
-          }
-        }
-      }
-      const sx = paneW / 160.0, sy = paneH / 120.0;
-      if (yf.vc4_vecs) {
-        for (const v of yf.vc4_vecs) {
-          const vx0 = 6 + v[0] * sx, vy0 = topY + v[1] * sy;
-          const vx1 = 6 + (v[0] + v[2] * 2.5) * sx, vy1 = topY + (v[1] + v[3] * 2.5) * sy;
-          ctx.strokeStyle = v[4] === 1 ? '#fde047' : 'rgba(56, 189, 248, 0.65)';
-          ctx.lineWidth = v[4] === 1 ? 1.8 : 1.0;
-          ctx.beginPath(); ctx.moveTo(vx0, vy0); ctx.lineTo(vx1, vy1); ctx.stroke();
-        }
-      }
-      if (yf.person_instances) {
-        for (const inst of yf.person_instances) {
-          if (!inst.uv_box) continue;
-          const [u0, v0, u1, v1] = inst.uv_box;
-          const bx = 6 + u0 * sx, by = topY + v0 * sy, bw = (u1 - u0) * sx, bh = (v1 - v0) * sy;
-          const isMother = inst.kind === 'MOTHER_CANDIDATE';
-          ctx.strokeStyle = isMother ? '#4ade80' : '#e879f9';
-          ctx.lineWidth = 2.0;
-          ctx.strokeRect(bx, by, bw, bh);
-          ctx.fillStyle = 'rgba(6, 10, 20, 0.88)';
-          ctx.fillRect(bx, Math.max(topY + 2, by - 13), Math.min(paneW - 8, 128), 12);
-          ctx.fillStyle = isMother ? '#4ade80' : '#f5d0fe';
-          ctx.font = 'bold 8.5px monospace';
-          ctx.fillText(`${isMother ? 'MOTHER' : 'STRANGER'} d=${inst.d_m}m (${inst.n_px}px)`, bx + 2, Math.max(topY + 11, by - 3));
-        }
-      }
-      ctx.strokeStyle = '#fb923c';
-      ctx.lineWidth = 1.3;
-      ctx.strokeRect(6, topY, paneW, paneH);
-      ctx.fillStyle = '#fed7aa';
-      ctx.font = 'bold 9.5px monospace';
-      ctx.fillText('2A. Head 2: yolo26n-seg Instances + VC4', 8, H - 9);
-
-      // =========================================================================
-      // PANE 2B (x=216, y=8): P(Dynamic) Matrix + Live 32-D `Segment26` Prototype Vector Bars & Cosine Sim
-      // =========================================================================
-      const rx0 = 216;
-      ctx.fillStyle = '#070d19';
-      ctx.fillRect(rx0, topY, paneW, paneH);
-      const gridH = 118;
-      const rcw = paneW / nColsS, rch = gridH / nRowsS;
-      if (yf.sem_tag_grid) {
-        for (let r = 0; r < nRowsS; r++) {
-          for (let c = 0; c < nColsS; c++) {
-            const isDyn = yf.sem_tag_grid[r][c] === 1;
-            const pDyn = (yf.prob_dyn_grid && yf.prob_dyn_grid[r]) ? yf.prob_dyn_grid[r][c] : (isDyn ? 0.8 : 0.1);
-            const bx = rx0 + c * rcw, by = topY + r * rch;
-            ctx.fillStyle = isDyn
-              ? `rgba(249, 115, 22, ${0.55 + 0.42 * pDyn})`
-              : `rgba(14, 165, 233, ${0.22 + 0.25 * (1.0 - pDyn)})`;
-            ctx.fillRect(bx, by, rcw, rch);
-            ctx.strokeStyle = 'rgba(15,23,42,0.7)';
-            ctx.lineWidth = 0.6;
-            ctx.strokeRect(bx, by, rcw, rch);
-            ctx.fillStyle = isDyn ? '#fef08a' : '#7dd3fc';
-            ctx.font = isDyn ? 'bold 7px monospace' : '6.5px monospace';
-            ctx.fillText(isDyn ? 'D' : 'S', bx + 2, by + 8);
-          }
-        }
-      }
-      // Bottom 102px of Pane 2B: 32-D Prototype Vector Bar Plot (`mother_proto_32d` vs `hugger_proto_32d`)
-      const pBoxY = topY + gridH + 2;
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
-      ctx.fillRect(rx0 + 2, pBoxY, paneW - 4, paneH - gridH - 4);
-      ctx.fillStyle = '#f8fafc';
-      ctx.font = 'bold 8.5px monospace';
-      ctx.fillText(`32-D Segment26 Prototypes (c_k ∈ R^32):`, rx0 + 6, pBoxY + 12);
-
-      const mProto = imp.mother_proto_32d || [];
-      const hProto = imp.hugger_proto_32d || [];
-      const barBaseY = pBoxY + 46;
-      ctx.strokeStyle = 'rgba(100,116,139,0.4)';
-      ctx.beginPath(); ctx.moveTo(rx0 + 6, barBaseY); ctx.lineTo(rx0 + paneW - 6, barBaseY); ctx.stroke();
-      for (let bi = 0; bi < 32; bi++) {
-        const bx = rx0 + 8 + bi * 5.8;
-        const mv = mProto[bi] !== undefined ? mProto[bi] : 0.0;
-        const hv = hProto[bi] !== undefined ? hProto[bi] : 0.0;
-        const mh = Math.max(-18, Math.min(18, mv * 24));
-        ctx.fillStyle = '#38bdf8';
-        ctx.fillRect(bx, mh >= 0 ? barBaseY - mh : barBaseY, 2.4, Math.max(1.5, Math.abs(mh)));
-        if (hProto.length > 0) {
-          const hh = Math.max(-18, Math.min(18, hv * 24));
-          ctx.fillStyle = '#e879f9';
-          ctx.fillRect(bx + 2.5, hh >= 0 ? barBaseY - hh : barBaseY, 2.4, Math.max(1.5, Math.abs(hh)));
-        }
-      }
-      ctx.fillStyle = '#38bdf8';
-      ctx.font = '8.5px monospace';
-      ctx.fillText(`🟦 Mother Bound: ${!!imp.mother_associated} (sim=${imp.mother_cosine_sim || 0.96})`, rx0 + 6, pBoxY + 76);
-      ctx.fillStyle = '#e879f9';
-      ctx.fillText(`🟪 Hugger Imprint: ${!!imp.hugger_imprinted} (sim=${imp.hugger_cosine_sim || 0.0})`, rx0 + 6, pBoxY + 90);
-
-      ctx.strokeStyle = '#fb923c';
-      ctx.lineWidth = 1.3;
-      ctx.strokeRect(rx0, topY, paneW, paneH);
-      ctx.fillStyle = '#fed7aa';
-      ctx.font = 'bold 9.5px monospace';
-      ctx.fillText('2B. [S/D] Matrix & 32-D Prototypes', rx0 + 2, H - 9);
-
-      // =========================================================================
-      // PANE 2C (x=426, y=8, w=208): Head 3 (`yolo26n-pose.pt` 17-Kpt Skeleton) + 2.5D Ankle Tag Inspector
-      // =========================================================================
-      const mx0 = 426, mw = 208, mh = paneH;
-      ctx.fillStyle = '#070c16';
-      ctx.fillRect(mx0, topY, mw, mh);
-      if (img && img.complete) {
-        ctx.globalAlpha = 0.25;
-        ctx.drawImage(img, mx0, topY, mw, mh);
-        ctx.globalAlpha = 1.0;
-      }
-      const psx = mw / 160.0, psy = (mh - 68) / 120.0;
-      // Draw 17-Keypoint Upper-Body Skeleton in Pane 2C (either live active or reference preview)
-      const kp = (poseH3 && poseH3.keypoints && Object.keys(poseH3.keypoints).length > 0)
-        ? poseH3.keypoints
-        : {
-            nose: [80, 26, 0.9],
-            l_shoulder: [62, 42, 0.9],
-            r_shoulder: [98, 42, 0.9],
-            l_elbow: [58, 64, 0.9],
-            r_elbow: [102, 64, 0.9],
-            l_wrist: [55, 86, 0.9],
-            r_wrist: [105, 86, 0.9]
-          };
-      const isPoseActive = !!poseH3.active;
-      const isHug = !!poseH3.is_hugging_pose;
-      ctx.strokeStyle = isPoseActive ? (isHug ? '#4ade80' : '#fbbf24') : 'rgba(148, 163, 184, 0.55)';
-      ctx.lineWidth = isPoseActive ? 2.4 : 1.5;
-      const links = [
-        ['l_shoulder', 'r_shoulder'],
-        ['l_shoulder', 'l_elbow'],
-        ['l_elbow', 'l_wrist'],
-        ['r_shoulder', 'r_elbow'],
-        ['r_elbow', 'r_wrist'],
-        ['nose', 'l_shoulder'],
-        ['nose', 'r_shoulder']
-      ];
-      for (const [kA, kB] of links) {
-        if (kp[kA] && kp[kB]) {
-          ctx.beginPath();
-          ctx.moveTo(mx0 + kp[kA][0] * psx, topY + kp[kA][1] * psy);
-          ctx.lineTo(mx0 + kp[kB][0] * psx, topY + kp[kB][1] * psy);
-          ctx.stroke();
-        }
-      }
-      for (const [kName, pt] of Object.entries(kp)) {
-        const kx = mx0 + pt[0] * psx, ky = topY + pt[1] * psy;
-        ctx.fillStyle = kName.includes('wrist') ? '#f43f5e' : '#38bdf8';
-        ctx.beginPath(); ctx.arc(kx, ky, 3.8, 0, Math.PI * 2); ctx.fill();
-        ctx.fillStyle = '#cbd5e1';
-        ctx.font = '7.5px monospace';
-        ctx.fillText(kName.replace('_shoulder', '_sh').replace('_elbow', '_el').replace('_wrist', '_wr'), kx + 5, ky + 3);
-      }
-
-      // Bottom 66px of Pane 2C: Head 3 Pose & 2.5D Ankle Tag Telemetry
-      const tBoxY = topY + mh - 66;
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
-      ctx.fillRect(mx0 + 2, tBoxY, mw - 4, 64);
-      ctx.fillStyle = isPoseActive ? (isHug ? '#4ade80' : '#fbbf24') : '#94a3b8';
-      ctx.font = 'bold 8.5px monospace';
-      ctx.fillText(`Head 3 Pose: ${poseH3.pose_name || 'STANDBY (Say "look up")'}`, mx0 + 6, tBoxY + 12);
-      ctx.fillStyle = '#e2e8f0';
-      ctx.font = '8px monospace';
-      ctx.fillText(`Wrist Cross Ratio: ${poseH3.wrist_cross_ratio || 0.0} (<0.55 = HUGGING)`, mx0 + 6, tBoxY + 24);
-      const lxyz = atag.last_seen_xyz || [0.74, -0.06, 0.085];
-      ctx.fillStyle = atag.occluded ? '#f87171' : '#4ade80';
-      ctx.fillText(`Ankle Tag: ${atag.status || 'VISIBLE'} (${atag.n_tag_px || 0}px)`, mx0 + 6, tBoxY + 38);
-      ctx.fillStyle = '#86efac';
-      ctx.fillText(`3D Pos: (${lxyz[0].toFixed(2)}, ${lxyz[1].toFixed(2)}, ${lxyz[2].toFixed(2)}m)`, mx0 + 6, tBoxY + 50);
-      ctx.fillStyle = '#c084fc';
-      ctx.fillText(`Party State: ${imp.mode || 'FOLLOWING_MOTHER_TAG'}`, mx0 + 6, tBoxY + 61);
-
-      ctx.strokeStyle = '#c084fc';
-      ctx.lineWidth = 1.3;
-      ctx.strokeRect(mx0, topY, mw, mh);
-      ctx.fillStyle = '#e9d5ff';
-      ctx.font = 'bold 9.5px monospace';
-      ctx.fillText('2C. Head 3: 17-Kpt Pose & 3D Ankle Tag', mx0 + 2, H - 9);
-    }
-
-    function renderAll() {
-      if (!BENCH.keyframes || BENCH.keyframes.length === 0) return;
-      curKf = Math.max(0, Math.min(curKf, BENCH.keyframes.length - 1));
-      const kf = BENCH.keyframes[curKf];
-      const lastKfNum = BENCH.keyframes[BENCH.keyframes.length - 1].kf;
-      document.getElementById('rng-kf').value = curKf;
-      document.getElementById('lbl-kf-time').textContent = `KF ${kf.kf} / ${lastKfNum} (${kf.t_s.toFixed(2)}s)`;
-      document.getElementById('lbl-kf-telemetry').textContent =
-        `Head Yaw: ${kf.cam_yaw_deg}° (${kf.cam_yaw_rate_dps}°/s) | Scale Base: ${kf.scale_base} vs GP: ${kf.scale_gp}`;
-      const ptLbl = document.getElementById('lbl-party-trick-status');
-      if (ptLbl && kf.yolo26_flame) {
-        const yf = kf.yolo26_flame;
-        const rm = yf.ring_map || {};
-        const imp = yf.imprint_state || rm.imprint_state || {};
-        const col = yf.collision_state || rm.collision_state || {};
-        const dfd = yf.dfd_state || yf.dfd_2step || {};
-        const m3 = rm.n_obstacle_map3_cells !== undefined ? rm.n_obstacle_map3_cells : (rm.n_unresolved_map3 || 0);
-        ptLbl.textContent = `Mode: ${imp.mode || 'FOLLOWING_MOTHER_TAG'} | MotherBound: ${!!imp.mother_associated} | Map3: ${col.status || 'CLEAR'}(${m3}) | DfD: ${dfd.active ? dfd.doubt_reason : 'Standby'}`;
-        const btnDfd = document.getElementById('btn-trigger-dfd');
-        if (btnDfd) {
-          if (dfd.active) {
-            btnDfd.classList.add('active');
-            btnDfd.style.background = '#0369a1';
-            btnDfd.textContent = `🔍 2-Step DfD: ON (${dfd.doubt_reason})`;
-          } else {
-            btnDfd.classList.remove('active');
-            btnDfd.style.background = '#1e293b';
-            btnDfd.textContent = '🔍 2-Step Lens Focus DfD (Key V)';
-          }
-        }
-        const btnBump = document.getElementById('btn-bump-map3');
-        if (btnBump) {
-          if (col.active_reflex || m3 > 0) {
-            btnBump.classList.add('active');
-            btnBump.style.background = '#86198f';
-            btnBump.textContent = `💥 Map 3 Active: ${col.status} (${m3} cells)`;
-          } else {
-            btnBump.classList.remove('active');
-            btnBump.style.background = '#1e293b';
-            btnBump.textContent = '💥 Bump Body → Map 3 (Key B)';
-          }
-        }
-      }
-      const rlLbl = document.getElementById('lbl-active-rl-skill');
-      if (rlLbl && kf.active_rl_skill) {
-        rlLbl.textContent = `Active RL Policy: ${kf.active_rl_skill}`;
-      }
-      renderCameraPanel(kf);
-      renderPangolin3D(kf);
-      renderDStarMapPanel(kf);
-      renderDepthWindow(kf);
-      renderSemanticWindow(kf);
-    }
-
-    // Click on Camera Panel to select one of the 64 patches
-    const cvCam = document.getElementById('cv-cam');
-    cvCam.addEventListener('pointerdown', e => {
-      const rect = cvCam.getBoundingClientRect();
-      const ux = (e.clientX - rect.left) * (160.0 / rect.width);
-      const vy = (e.clientY - rect.top) * (120.0 / rect.height);
-      const kf = BENCH.keyframes[curKf];
-      let best = 0, bestD = 1e9;
-      kf.patches.forEach((p, idx) => {
-        const d = Math.hypot(p.u - ux, p.v - vy);
-        if (d < bestD) { bestD = d; best = idx; }
-      });
-      selectedPatchIdx = best;
-      renderAll();
-    });
-
-    // Click on Interactive D* Lite 2D Map to set a live 2.5D navigation goal!
-    const cvDstar = document.getElementById('cv-dstar-map');
-    if (cvDstar) {
-      cvDstar.addEventListener('pointerdown', e => {
-        const b = cvDstar._mapBounds;
-        if (!b) return;
-        const rect = cvDstar.getBoundingClientRect();
-        const px = (e.clientX - rect.left) * (cvDstar.width / rect.width);
-        const py = (e.clientY - rect.top) * (cvDstar.height / rect.height);
-        if (px < b.padL || px > b.padL + b.plotW || py < b.padT || py > b.padT + b.plotH) return;
-        const xw = b.xMin + ((px - b.padL) / b.plotW) * (b.xMax - b.xMin);
-        const yw = b.yMin + (1.0 - (py - b.padT) / b.plotH) * (b.yMax - b.yMin);
-        setWaypoint(Number(xw.toFixed(2)), Number(yw.toFixed(2)), 'MapClick');
-      });
-    }
-
-    // Orbit, Pan & Wheel-Zoom 3D Pangolin Canvas
-    const cvPang = document.getElementById('cv-pangolin');
-    cvPang.addEventListener('contextmenu', e => e.preventDefault());
-    cvPang.addEventListener('pointerdown', e => {
-      e.preventDefault();
-      if (e.button === 2 || e.button === 1 || e.shiftKey) {
-        draggingPan = true;
-        draggingOrbit = false;
-        cvPang.style.cursor = 'move';
-      } else {
-        draggingOrbit = true;
-        draggingPan = false;
-        cvPang.style.cursor = 'grabbing';
-      }
-      lastMouseX = e.clientX;
-      lastMouseY = e.clientY;
-      cvPang.setPointerCapture(e.pointerId);
-    });
-    cvPang.addEventListener('pointermove', e => {
-      if (!draggingOrbit && !draggingPan) return;
-      const dx = e.clientX - lastMouseX;
-      const dy = e.clientY - lastMouseY;
-      if (draggingPan) {
-        const rect = cvPang.getBoundingClientRect();
-        pangolinPanX += dx * (cvPang.width / Math.max(1, rect.width));
-        pangolinPanY += dy * (cvPang.height / Math.max(1, rect.height));
-      } else if (draggingOrbit) {
-        orbitAz += dx * 0.01;
-        orbitEl = Math.max(0.15, Math.min(1.35, orbitEl + dy * 0.01));
-      }
-      lastMouseX = e.clientX;
-      lastMouseY = e.clientY;
-      renderAll();
-    });
-    cvPang.addEventListener('pointerup', () => {
-      draggingOrbit = false;
-      draggingPan = false;
-      cvPang.style.cursor = 'grab';
-    });
-    cvPang.addEventListener('wheel', e => {
-      e.preventDefault();
-      const rect = cvPang.getBoundingClientRect();
-      const mx = (e.clientX - rect.left) * (cvPang.width / Math.max(1, rect.width));
-      const my = (e.clientY - rect.top) * (cvPang.height / Math.max(1, rect.height));
-      const oldZoom = pangolinZoom;
-      const factor = e.deltaY < 0 ? 1.15 : 0.87;
-      const newZoom = Math.max(0.35, Math.min(4.5, oldZoom * factor));
-      const cxOld = cvPang.width * 0.46 + pangolinPanX;
-      const cyOld = cvPang.height * 0.64 + pangolinPanY;
-      const ratio = newZoom / oldZoom;
-      const cxNew = mx - (mx - cxOld) * ratio;
-      const cyNew = my - (my - cyOld) * ratio;
-      pangolinPanX = cxNew - cvPang.width * 0.46;
-      pangolinPanY = cyNew - cvPang.height * 0.64;
-      pangolinZoom = newZoom;
-      renderAll();
-    }, { passive: false });
-    cvPang.addEventListener('dblclick', () => {
-      resetPangolinView();
-    });
-
-    updateHeaderBadges();
-    renderAll();
-    setInterval(() => {
-      if (playing && !liveFollow && BENCH.keyframes.length > 0) {
-        curKf = (curKf + 1) % BENCH.keyframes.length;
-        renderAll();
-      }
-    }, 450);
-
-    function updateKeycapUI() {
-      ['w', 'a', 's', 'd', 'q', 'e', 'j', 'l'].forEach(k => {
+    function updateUI() {
+      document.getElementById('btn-play').textContent = state.paused ? 'Pause Sim: ON' : 'Pause Sim: OFF';
+      document.getElementById('btn-play').classList.toggle('active', state.paused);
+      document.getElementById('btn-patrol').textContent = state.patrol ? 'Auto-Patrol: ON' : 'Auto-Patrol: OFF';
+      document.getElementById('btn-patrol').classList.toggle('active', state.patrol);
+      document.getElementById('btn-headscan').textContent = state.auto_head ? 'Auto Head Sweep: ON' : 'Auto Head Sweep: OFF';
+      document.getElementById('btn-headscan').classList.toggle('active', state.auto_head);
+      document.getElementById('btn-follow-ankle').textContent = state.follow_ankle ? 'Follow Ankle: ON' : 'Follow Ankle: OFF';
+      document.getElementById('btn-follow-ankle').classList.toggle('active', state.follow_ankle);
+      document.getElementById('btn-ankle-walk').textContent = state.ankle_auto_walk ? 'Auto-Stroll Ankle: ON' : 'Auto-Stroll Ankle: OFF';
+      document.getElementById('btn-ankle-walk').classList.toggle('active', state.ankle_auto_walk);
+      const sR = document.getElementById('sld-head-roll');
+      const sP = document.getElementById('sld-head-pitch');
+      const sY = document.getElementById('sld-head-yaw');
+      if (sR) sR.value = state.head_roll.toFixed(2);
+      if (sP) sP.value = state.head_pitch.toFixed(2);
+      if (sY) sY.value = state.head_yaw.toFixed(2);
+      document.getElementById('lbl-head-roll').textContent = Math.round(state.head_roll * 180 / Math.PI) + '\u00B0';
+      document.getElementById('lbl-head-pitch').textContent = Math.round(state.head_pitch * 180 / Math.PI) + '\u00B0';
+      document.getElementById('lbl-head-yaw').textContent = Math.round(state.head_yaw * 180 / Math.PI) + '\u00B0';
+      ['w','s','a','d','q','e','j','l'].forEach(k => {
         const el = document.getElementById('key-' + k);
-        if (el) {
-          if (heldKeys[k]) el.classList.add('pressed');
-          else el.classList.remove('pressed');
-        }
+        if (el) el.classList.toggle('pressed', !!heldKeys[k]);
       });
-      const bp = document.getElementById('btn-patrol');
-      if (bp) {
-        if (patrolMode) {
-          bp.classList.add('active');
-          bp.textContent = '🧭 Auto-Patrol: ON';
-        } else {
-          bp.classList.remove('active');
-          bp.textContent = '🧭 Auto-Patrol: OFF';
-        }
-      }
-      const bh = document.getElementById('btn-headscan');
-      if (bh) {
-        if (autoHeadScan) {
-          bh.classList.add('active');
-          bh.textContent = '👀 Auto Head Sweep: ON';
-        } else {
-          bh.classList.remove('active');
-          bh.textContent = `👀 Head Manual (${Math.round(manualHeadYaw * 57.3)}°)`;
-        }
-      }
-      const bfa = document.getElementById('btn-follow-ankle');
-      if (bfa) {
-        if (followAnkleMode) {
-          bfa.classList.add('active');
-          bfa.style.background = '#0e7490';
-          bfa.textContent = '🦿 Follow Ankle Tag: ON';
-        } else {
-          bfa.classList.remove('active');
-          bfa.style.background = '#1e293b';
-          bfa.textContent = '🦿 Follow Ankle Tag: OFF';
-        }
-      }
-      const baw = document.getElementById('btn-ankle-walk');
-      if (baw) {
-        if (ankleAutoWalk) {
-          baw.classList.add('active');
-          baw.textContent = '🚶 Auto-Stroll Ankle: ON';
-        } else {
-          baw.classList.remove('active');
-          baw.textContent = '🚶 Auto-Stroll Ankle: OFF';
-        }
-      }
-      [
-        { id: 'goal', label: 'goal' },
-        { id: 'left', label: 'steps' },
-        { id: 'home', label: 'home' }
-      ].forEach(item => {
-        const b = document.getElementById('btn-wp-' + item.id);
-        if (b) {
-          if (wpActive && wpTarget.label.toLowerCase() === item.label) b.classList.add('active');
-          else b.classList.remove('active');
-        }
-      });
-    }
-
-    function recomputeDriveFromHeldKeys() {
-      let vx = 0.0, vy = 0.0, wz = 0.0;
-      let anyDrive = false;
-      if (heldKeys['w']) { vx += 0.29; anyDrive = true; }
-      if (heldKeys['s']) { vx -= 0.22; anyDrive = true; }
-      // Zero-Radius Turn-in-Place ("turn on wherever you are"): pressing A or D alone keeps vx=0.0 and spins around body center!
-      if (heldKeys['a']) { wz += 1.35; anyDrive = true; }
-      if (heldKeys['d']) { wz -= 1.35; anyDrive = true; }
-      if (heldKeys['q']) { vy += 0.24; anyDrive = true; }
-      if (heldKeys['e']) { vy -= 0.24; anyDrive = true; }
-      if (anyDrive) {
-        patrolMode = false;
-        wpActive = false;
-        followAnkleMode = false;
-      }
-      latchedVx = vx;
-      latchedVy = vy;
-      latchedWz = wz;
-      activeDriveKey = anyDrive ? 'held' : '';
-    }
-
-    async function sendTeleopState() {
-      if (heldKeys['j']) { autoHeadScan = false; manualHeadYaw = Math.min(0.85, manualHeadYaw + 0.12); }
-      if (heldKeys['l']) { autoHeadScan = false; manualHeadYaw = Math.max(-0.85, manualHeadYaw - 0.12); }
-      const vx = Math.max(-0.25, Math.min(0.35, latchedVx));
-      const vy = Math.max(-0.30, Math.min(0.30, latchedVy));
-      const wz = Math.max(-1.40, Math.min(1.40, latchedWz));
-      updateKeycapUI();
       const lbl = document.getElementById('lbl-teleop-cmd');
-      if (lbl) {
-        if (followAnkleMode) {
-          lbl.textContent = `🦿 D* Lite → Ankle Tag (${ankleTargetXY.x.toFixed(2)},${ankleTargetXY.y.toFixed(2)})`;
-        } else if (wpActive) {
-          lbl.textContent = `🎯 D* Lite → ${wpTarget.label} (${wpTarget.x.toFixed(2)},${wpTarget.y.toFixed(2)})`;
-        } else if (patrolMode) {
-          lbl.textContent = 'Mode: Auto-Patrol';
-        } else {
-          lbl.textContent = `vx=${vx.toFixed(2)} vy=${vy.toFixed(2)} wz=${wz.toFixed(2)}`;
-        }
-      }
-      renderAll();
+      if (state.follow_ankle) lbl.textContent = 'Follow Ankle (' + state.ankle_x.toFixed(2) + ', ' + state.ankle_y.toFixed(2) + ')';
+      else if (state.wp_active) lbl.textContent = 'D* WP (' + state.wp_x.toFixed(2) + ', ' + state.wp_y.toFixed(2) + ')';
+      else if (state.patrol) lbl.textContent = 'Auto-Patrol';
+      else lbl.textContent = 'vx=' + state.vx.toFixed(2) + ' vy=' + state.vy.toFixed(2) + ' wz=' + state.wz.toFixed(2);
+    }
+
+    async function sendTeleop(extra) {
+      if (heldKeys['j']) { state.auto_head = false; state.head_yaw = Math.min(0.85, state.head_yaw + 0.12); }
+      if (heldKeys['l']) { state.auto_head = false; state.head_yaw = Math.max(-0.85, state.head_yaw - 0.12); }
+      updateUI();
       try {
         await fetch(LIVE_API_BASE + '/api/teleop', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({
-            patrol: patrolMode,
-            wp_active: wpActive,
-            wp_x: wpTarget.x,
-            wp_y: wpTarget.y,
-            follow_ankle: followAnkleMode,
-            ankle_auto_walk: ankleAutoWalk,
-            ankle_x: ankleTargetXY.x,
-            ankle_y: ankleTargetXY.y,
-            auto_head: autoHeadScan,
-            vx: vx,
-            vy: vy,
-            wz: wz,
-            head_yaw: manualHeadYaw
-          })
+          body: JSON.stringify(Object.assign({}, state, extra || {}))
         });
-      } catch (e) {}
+      } catch (err) {}
     }
 
-    function toggleFollowAnkle() {
-      followAnkleMode = !followAnkleMode;
-      if (followAnkleMode) {
-        patrolMode = false;
-        wpActive = false;
-        latchedVx = 0.0; latchedVy = 0.0; latchedWz = 0.0; activeDriveKey = '';
-      }
-      sendTeleopState();
-    }
-
-    function moveAnkleTarget(x, y, autoWalk) {
-      ankleTargetXY = { x: x, y: y };
-      ankleAutoWalk = !!autoWalk;
-      followAnkleMode = true;
-      patrolMode = false;
-      wpActive = false;
-      latchedVx = 0.0; latchedVy = 0.0; latchedWz = 0.0; activeDriveKey = '';
-      sendTeleopState();
-    }
-
-    function toggleAnkleAutoWalk() {
-      ankleAutoWalk = !ankleAutoWalk;
-      if (ankleAutoWalk) {
-        followAnkleMode = true;
-        patrolMode = false;
-        wpActive = false;
-        latchedVx = 0.0; latchedVy = 0.0; latchedWz = 0.0; activeDriveKey = '';
-      }
-      sendTeleopState();
-    }
-
-    function setWaypoint(x, y, label) {
-      patrolMode = false;
-      followAnkleMode = false;
-      latchedVx = 0.0; latchedVy = 0.0; latchedWz = 0.0; activeDriveKey = '';
-      Object.keys(heldKeys).forEach(k => heldKeys[k] = false);
-      wpActive = true;
-      wpTarget = { x: x, y: y, label: label };
-      sendTeleopState();
-    }
-
-    function holdKey(k, isDown) {
+    function holdKey(k, down) {
       const prev = !!heldKeys[k];
-      heldKeys[k] = !!isDown;
-      if (['w', 'a', 's', 'd', 'q', 'e'].includes(k)) {
-        recomputeDriveFromHeldKeys();
-        if (prev !== !!isDown) {
-          sendTeleopState();
-        } else {
-          updateKeycapUI();
-        }
-      } else {
-        if (isDown) sendTeleopState();
-        else updateKeycapUI();
-      }
+      heldKeys[k] = !!down;
+      if (['w','a','s','d','q','e'].includes(k)) { recomputeDrive(); if (prev !== !!down) sendTeleop(); else updateUI(); }
+      else if (down) sendTeleop(); else updateUI();
     }
-
-    function stopDuckNow() {
-      patrolMode = false;
-      wpActive = false;
-      followAnkleMode = false;
-      latchedVx = 0.0; latchedVy = 0.0; latchedWz = 0.0; activeDriveKey = '';
-      Object.keys(heldKeys).forEach(k => heldKeys[k] = false);
-      sendTeleopState();
+    function stopDuckNow() { state.patrol = false; state.wp_active = false; state.follow_ankle = false; state.vx = 0; state.vy = 0; state.wz = 0; Object.keys(heldKeys).forEach(k => heldKeys[k] = false); sendTeleop(); }
+    function togglePause() { state.paused = !state.paused; sendTeleop(); }
+    function togglePatrol() { state.patrol = !state.patrol; if (state.patrol) { state.wp_active = false; state.follow_ankle = false; state.vx = 0; state.vy = 0; state.wz = 0; } sendTeleop(); }
+    function toggleHeadScan() { state.auto_head = !state.auto_head; if (state.auto_head) { state.head_roll = 0; state.head_pitch = 0; state.head_yaw = 0; } sendTeleop(); }
+    function setHeadRPY() {
+      state.auto_head = false;
+      state.head_roll = parseFloat(document.getElementById('sld-head-roll').value) || 0.0;
+      state.head_pitch = parseFloat(document.getElementById('sld-head-pitch').value) || 0.0;
+      state.head_yaw = parseFloat(document.getElementById('sld-head-yaw').value) || 0.0;
+      sendTeleop();
     }
-
-    function togglePatrolMode() {
-      patrolMode = !patrolMode;
-      if (patrolMode) {
-        wpActive = false;
-        followAnkleMode = false;
-        latchedVx = 0.0; latchedVy = 0.0; latchedWz = 0.0; activeDriveKey = '';
-      }
-      sendTeleopState();
+    function resetHeadRPY() {
+      state.auto_head = false;
+      state.head_roll = 0.0;
+      state.head_pitch = 0.0;
+      state.head_yaw = 0.0;
+      sendTeleop();
     }
-
-    function toggleHeadScan() {
-      autoHeadScan = !autoHeadScan;
-      if (autoHeadScan) manualHeadYaw = 0.0;
-      sendTeleopState();
+    function setWaypoint(x, y) { state.patrol = false; state.follow_ankle = false; state.vx = 0; state.vy = 0; state.wz = 0; Object.keys(heldKeys).forEach(k => heldKeys[k] = false); state.wp_active = true; state.wp_x = x; state.wp_y = y; sendTeleop(); }
+    function setCustomWaypoint() { setWaypoint(parseFloat(document.getElementById('inp-wp-x').value) || 0, parseFloat(document.getElementById('inp-wp-y').value) || -0.7); }
+    function toggleFollowAnkle() { state.follow_ankle = !state.follow_ankle; if (state.follow_ankle) { state.patrol = false; state.wp_active = false; state.vx = 0; state.vy = 0; state.wz = 0; } sendTeleop(); }
+    function moveAnkleTarget(x, y, autoWalk) { state.ankle_x = x; state.ankle_y = y; state.ankle_auto_walk = !!autoWalk; state.follow_ankle = true; state.patrol = false; state.wp_active = false; state.vx = 0; state.vy = 0; state.wz = 0; sendTeleop(); }
+    function setCustomAnkle() { moveAnkleTarget(parseFloat(document.getElementById('inp-ax').value) || 0.74, parseFloat(document.getElementById('inp-ay').value) || -0.78, false); }
+    function toggleAnkleAutoWalk() { state.ankle_auto_walk = !state.ankle_auto_walk; if (state.ankle_auto_walk) { state.follow_ankle = true; state.patrol = false; state.wp_active = false; } sendTeleop(); }
+    function triggerParty(cmd) {
+      document.getElementById('lbl-party-status').textContent = 'Triggered: ' + cmd;
+      if (cmd === 'look_up_hug' || cmd === 'cut_it_out') { state.follow_ankle = true; state.patrol = false; state.wp_active = false; }
+      sendTeleop({ party_cmd: cmd });
     }
-
-    async function triggerRlSkill(skillId) {
-      const rlLbl = document.getElementById('lbl-active-rl-skill');
-      if (rlLbl) rlLbl.textContent = `Active RL Policy: ${skillId} (Triggered!)`;
-      try {
-        await fetch(LIVE_API_BASE + '/api/teleop', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({
-            patrol: patrolMode,
-            wp_active: wpActive,
-            wp_x: wpTarget.x,
-            wp_y: wpTarget.y,
-            follow_ankle: followAnkleMode,
-            ankle_auto_walk: ankleAutoWalk,
-            ankle_x: ankleTargetXY.x,
-            ankle_y: ankleTargetXY.y,
-            auto_head: autoHeadScan,
-            vx: latchedVx,
-            vy: latchedVy,
-            wz: latchedWz,
-            head_yaw: manualHeadYaw,
-            rl_skill: skillId
-          })
-        });
-      } catch (e) {}
+    function toggleFilament(key) {
+      state.filament_opts[key] = !state.filament_opts[key];
+      const map = { shadows: ['btn-fil-shadows', 'Soft Shadows'], reflections: ['btn-fil-reflect', 'PBR Reflections'], post_processing: ['btn-fil-postfx', 'ACES Post-FX'], haze: ['btn-fil-haze', 'Haze & Skybox'] };
+      const [id, label] = map[key];
+      const el = document.getElementById(id);
+      el.classList.toggle('active', state.filament_opts[key]);
+      el.textContent = label + (state.filament_opts[key] ? ': ON' : ': OFF');
+      sendTeleop();
     }
+    function triggerRlSkill(skill) { document.getElementById('lbl-rl-skill').textContent = 'Active RL: ' + skill; sendTeleop({ rl_skill: skill }); }
 
-    async function triggerPartyCommand(cmd) {
-      if (cmd === 'look_up_hug' || cmd === 'cut_it_out') {
-        followAnkleMode = true;
-        patrolMode = false;
-        wpActive = false;
-      }
-      updateKeycapUI();
-      try {
-        const res = await fetch(LIVE_API_BASE + '/api/teleop', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({
-            patrol: patrolMode,
-            wp_active: wpActive,
-            wp_x: wpTarget.x,
-            wp_y: wpTarget.y,
-            follow_ankle: followAnkleMode,
-            ankle_auto_walk: ankleAutoWalk,
-            ankle_x: ankleTargetXY.x,
-            ankle_y: ankleTargetXY.y,
-            auto_head: autoHeadScan,
-            vx: latchedVx,
-            vy: latchedVy,
-            wz: latchedWz,
-            head_yaw: manualHeadYaw,
-            party_cmd: cmd
-          })
-        });
-        if (!res.ok) throw new Error('offline');
-      } catch (e) {
-        // Offline replay jump to the keyframe demonstrating this Step!
-        if (cmd === 'bump_map3') onScrubKf(6);
-        else if (cmd === 'trigger_dfd') onScrubKf(10);
-        else if (cmd === 'look_up_no_pose') onScrubKf(14);
-        else if (cmd === 'look_up_hug') onScrubKf(17);
-        else if (cmd === 'cut_it_out') onScrubKf(21);
-      }
-    }
-
-    const filamentOpts = { shadows: true, reflections: true, post_processing: true, haze: true };
-    async function toggleFilamentOpt(optKey) {
-      filamentOpts[optKey] = !filamentOpts[optKey];
-      const mapBtn = {
-        shadows: ['btn-fil-shadows', '☀️ Soft Shadows'],
-        reflections: ['btn-fil-reflect', '🪞 PBR Reflections'],
-        post_processing: ['btn-fil-postfx', '🎬 ACES Post-FX'],
-        haze: ['btn-fil-haze', '🌫️ Haze & Skybox'],
-      };
-      if (mapBtn[optKey]) {
-        const el = document.getElementById(mapBtn[optKey][0]);
-        if (el) {
-          el.classList.toggle('active', filamentOpts[optKey]);
-          el.textContent = `${mapBtn[optKey][1]}: ${filamentOpts[optKey] ? 'ON' : 'OFF'}`;
-        }
-      }
-      try {
-        await fetch(LIVE_API_BASE + '/api/teleop', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({
-            patrol: patrolMode,
-            wp_active: wpActive,
-            wp_x: wpTarget.x,
-            wp_y: wpTarget.y,
-            follow_ankle: followAnkleMode,
-            ankle_auto_walk: ankleAutoWalk,
-            ankle_x: ankleTargetXY.x,
-            ankle_y: ankleTargetXY.y,
-            auto_head: autoHeadScan,
-            vx: latchedVx,
-            vy: latchedVy,
-            wz: latchedWz,
-            head_yaw: manualHeadYaw,
-            filament_opts: filamentOpts,
-          })
-        });
-      } catch (e) {}
-    }
-
-    window.addEventListener('keydown', e => {
-      if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
-      const k = e.key.toLowerCase();
-      if (['w', 'a', 's', 'd', 'q', 'e'].includes(k)) {
-        e.preventDefault();
-        if (heldKeys[k]) return; // already held; avoid OS key-repeat flood
-        heldKeys[k] = true;
-        recomputeDriveFromHeldKeys();
-        sendTeleopState();
-      } else if (['j', 'l'].includes(k)) {
-        e.preventDefault();
-        heldKeys[k] = true;
-        sendTeleopState();
-      } else if (e.key === 'ArrowLeft') {
-        e.preventDefault();
-        heldKeys['j'] = true;
-        sendTeleopState();
-      } else if (e.key === 'ArrowRight') {
-        e.preventDefault();
-        heldKeys['l'] = true;
-        sendTeleopState();
-      } else if (e.key === ' ') {
-        e.preventDefault();
-        stopDuckNow();
-      } else if (k === 'p') {
-        togglePatrolMode();
-      } else if (k === 'h') {
-        toggleHeadScan();
-      } else if (k === 'v') {
-        triggerPartyCommand('trigger_dfd');
-      } else if (k === 'b') {
-        triggerPartyCommand('bump_map3');
-      } else if (k === 'u') {
-        triggerPartyCommand('look_up_hug');
-      } else if (k === 'i') {
-        triggerPartyCommand('look_up_no_pose');
-      } else if (k === 'c') {
-        triggerPartyCommand('cut_it_out');
-      }
+    window.addEventListener('keydown', ev => {
+      if (ev.target && ['INPUT', 'SELECT', 'TEXTAREA'].includes(ev.target.tagName)) return;
+      const k = ev.key.toLowerCase();
+      const arrowMap = { arrowup: 'w', arrowdown: 's', arrowleft: 'a', arrowright: 'd' };
+      const dk = arrowMap[k] || k;
+      if (['w','a','s','d','q','e','j','l'].includes(dk)) { ev.preventDefault(); holdKey(dk, true); }
+      else if (k === ' ') { ev.preventDefault(); stopDuckNow(); }
+      else if (k === 'p') togglePatrol();
+      else if (k === 'f') toggleFollowAnkle();
+      else if (k === 'h') setWaypoint(0.0, -0.70);
+      else if (k === 'v') triggerParty('trigger_dfd');
+      else if (k === 'b') triggerParty('bump_map3');
+      else if (k === 'u') triggerParty('look_up_hug');
+      else if (k === 'i') triggerParty('look_up_no_pose');
+      else if (k === 'c') triggerParty('cut_it_out');
     });
-
-    window.addEventListener('keyup', e => {
-      const k = e.key.toLowerCase();
-      if (['w', 'a', 's', 'd', 'q', 'e'].includes(k)) {
-        if (!heldKeys[k]) return;
-        heldKeys[k] = false;
-        recomputeDriveFromHeldKeys();
-        sendTeleopState(); // immediately cut drive command on key release!
-      } else if (['j', 'l'].includes(k)) {
-        heldKeys[k] = false;
-        updateKeycapUI();
-      } else if (e.key === 'ArrowLeft') {
-        heldKeys['j'] = false;
-        updateKeycapUI();
-      } else if (e.key === 'ArrowRight') {
-        heldKeys['l'] = false;
-        updateKeycapUI();
-      }
+    window.addEventListener('keyup', ev => {
+      const k = ev.key.toLowerCase();
+      const arrowMap = { arrowup: 'w', arrowdown: 's', arrowleft: 'a', arrowright: 'd' };
+      const dk = arrowMap[k] || k;
+      if (['w','a','s','d','q','e','j','l'].includes(dk)) holdKey(dk, false);
     });
-
-    window.addEventListener('blur', () => {
-      const hadDrive = ['w', 'a', 's', 'd', 'q', 'e'].some(k => heldKeys[k]);
-      Object.keys(heldKeys).forEach(k => heldKeys[k] = false);
-      if (hadDrive) {
-        recomputeDriveFromHeldKeys();
-        sendTeleopState();
-      } else {
-        updateKeycapUI();
-      }
-    });
-
-    // Poll live MuJoCo keyframes when connected to the local Python server (works both over http://127.0.0.1:9530 and inside VS Code Integrated Browser!)
-    let pollInFlight = false;
-    let lastKfSeq = BENCH.keyframes.length > 0 ? BENCH.keyframes[BENCH.keyframes.length - 1].kf : -1;
-    setInterval(async () => {
-      if (pollInFlight) return;
-      pollInFlight = true;
-      try {
-        const res = await fetch(LIVE_API_BASE + '/api/live_bench?after=' + lastKfSeq, { cache: 'no-store' });
-        if (!res.ok) return;
-        const delta = await res.json();
-        if (delta && delta.new_keyframes && delta.new_keyframes.length > 0) {
-          delta.new_keyframes.forEach((k, idx) => {
-            BENCH.keyframes.push(k);
-            if (delta.new_gt && delta.new_gt[idx]) BENCH.gt_traj.push(delta.new_gt[idx]);
-            if (delta.new_base && delta.new_base[idx]) BENCH.dmvio_only_traj.push(delta.new_base[idx]);
-            if (delta.new_gp && delta.new_gp[idx]) BENCH.dmvio_gp_traj.push(delta.new_gp[idx]);
-            const ic = new Image(); ic.src = k.img_clean_b64; cleanImgs.push(ic);
-            const ir = new Image(); ir.src = k.img_rs_b64; rsImgs.push(ir);
-            lastKfSeq = k.kf;
-          });
-          while (BENCH.keyframes.length > 32) {
-            BENCH.keyframes.shift();
-            if (BENCH.gt_traj.length > 32) BENCH.gt_traj.shift();
-            if (BENCH.dmvio_only_traj.length > 32) BENCH.dmvio_only_traj.shift();
-            if (BENCH.dmvio_gp_traj.length > 32) BENCH.dmvio_gp_traj.shift();
-            if (cleanImgs.length > 32) cleanImgs.shift();
-            if (rsImgs.length > 32) rsImgs.shift();
-          }
-          document.getElementById('rng-kf').max = Math.max(0, BENCH.keyframes.length - 1);
-          BENCH.summary = delta.summary;
-          updateHeaderBadges();
-          if (liveFollow) {
-            curKf = BENCH.keyframes.length - 1;
-            const lastClean = cleanImgs[curKf];
-            const lastRs = rsImgs[curKf];
-            if (lastClean && !lastClean.complete) {
-              lastClean.onload = () => renderAll();
-            }
-            if (lastRs && !lastRs.complete) {
-              lastRs.onload = () => renderAll();
-            }
-            renderAll();
-          } else {
-            curKf = Math.min(curKf, BENCH.keyframes.length - 1);
-          }
-        }
-      } catch (err) {
-      } finally {
-        pollInFlight = false;
-      }
-    }, 150);
+    setInterval(() => { if (Object.values(heldKeys).some(Boolean)) sendTeleop(); }, 180);
+    updateUI();
   </script>
 </body>
-</html>
-"""
+</html>"""
 
 
 def _open_in_vscode_integrated_browser(out_html_path: Path, url: str) -> None:
@@ -4910,6 +2339,7 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
         "view_mode": "both",
         "patrol": ("--patrol" in sys.argv),
         "wp_active": False,
+        "wp_seq": 0,
         "wp_x": 0.85,
         "wp_y": -0.70,
         "follow_ankle": False,
@@ -4921,6 +2351,7 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
         "vy": 0.0,
         "wz": 0.0,
         "last_vel_t": 0.0,
+        "head_roll": 0.0,
         "head_yaw": 0.0,
         "head_pitch": 0.0,
         "party_cmd": "",
@@ -4955,6 +2386,8 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                         wp_req = bool(data.get("wp_active", False))
                         patrol_req = bool(data.get("patrol", False))
                         ankle_req = False if has_vel else bool(data.get("follow_ankle", False))
+                        if "paused" in data:
+                            teleop_state["paused"] = bool(data["paused"])
                         teleop_state["patrol"] = patrol_req
                         teleop_state["wp_active"] = wp_req
                         teleop_state["wp_x"] = float(np.clip(data.get("wp_x", 0.85), -1.5, 2.5))
@@ -4963,7 +2396,9 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                         teleop_state["ankle_auto_walk"] = bool(data.get("ankle_auto_walk", False))
                         teleop_state["ankle_x"] = float(np.clip(data.get("ankle_x", 0.65), -1.2, 2.2))
                         teleop_state["ankle_y"] = float(np.clip(data.get("ankle_y", -0.75), -2.0, 1.2))
-                        teleop_state["auto_head"] = bool(data.get("auto_head", True))
+                        teleop_state["auto_head"] = bool(data.get("auto_head", False))
+                        teleop_state["head_roll"] = float(np.clip(data.get("head_roll", 0.0), -0.60, 0.60))
+                        teleop_state["head_pitch"] = float(np.clip(data.get("head_pitch", 0.0), -0.75, 0.75))
                         teleop_state["head_yaw"] = float(np.clip(data.get("head_yaw", 0.0), -0.85, 0.85))
                         if data.get("party_cmd"):
                             teleop_state["party_cmd"] = str(data.get("party_cmd"))
@@ -5001,19 +2436,10 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
         def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             if parsed.path in ("/", "/index.html", "/dmvio-inspector"):
-                with live_lock:
-                    snap_bench = {
-                        "summary": dict(bench_data["summary"]),
-                        "world_landmarks": list(bench_data.get("world_landmarks", [])),
-                        "gt_traj": list(bench_data["gt_traj"][-32:]),
-                        "dmvio_only_traj": list(bench_data["dmvio_only_traj"][-32:]),
-                        "dmvio_gp_traj": list(bench_data["dmvio_gp_traj"][-32:]),
-                        "keyframes": list(bench_data["keyframes"][-32:]),
-                    }
                 body = (
                     HTML_TEMPLATE
                     .replace("__LIVE_PORT__", str(actual_port))
-                    .replace("__BENCH_JSON_PLACEHOLDER__", json.dumps(snap_bench))
+                    .replace("__RL_SKILLS_JSON__", json.dumps(list(POLICY_ZOO.keys())))
                     .encode("utf-8")
                 )
                 try:
@@ -5141,8 +2567,10 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                             wy = float(np.clip(payload.get("y", -0.70), -2.2, 1.5))
                         else:
                             wx, wy = presets[action_id]
+                        new_wp_seq = int(teleop_state.get("wp_seq", 0)) + 1
                         teleop_state.update({
                             "wp_active": True,
+                            "wp_seq": new_wp_seq,
                             "patrol": False,
                             "follow_ankle": False,
                             "wp_x": wx,
@@ -5152,6 +2580,7 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                             "wz": 0.0,
                         })
                         mj_key_until["t"] = 0.0
+                        print(f"  [D* Lite Waypoint] Goal -> ({wx:+.2f}, {wy:+.2f}) (seq={new_wp_seq})")
                     elif action_id in ("ankle_visible", "ankle_occlude", "set_ankle"):
                         if action_id == "ankle_visible":
                             ax, ay = 0.74, -0.78
@@ -5192,9 +2621,7 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
             ui_snap = dict(teleop_state)
             ui_snap["filament_opts"] = dict(teleop_state.get("filament_opts", {}))
         if rerun_vis is not None:
-            rerun_vis.update_controls_panel(ui_snap, status_line=f"Action fired: {action_id}")
-        if native_deck is not None:
-            native_deck.update_state(ui_snap)
+            rerun_vis.log_event(f"Action fired: {action_id}", level="INFO")
 
     def on_mj_key(keycode: int) -> None:
         now_t = time.perf_counter()
@@ -5265,6 +2692,7 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
     fx_320_0 = fy_320_0
     cam_xpos0 = bridge.data.cam_xpos[0].copy()
     cam_xmat0 = bridge.data.cam_xmat[0].reshape(3, 3).copy()
+    cam_xpos0_depth = cam_xpos0 - 0.005 * cam_xmat0[:, 2]
     pts0 = select_high_gradient_patches(gray0, depth_m=depth0, max_pts=64)
     patches0 = []
     for p_idx, (u, v, _) in enumerate(pts0):
@@ -5273,7 +2701,7 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
         rho_true = 1.0 / d_true
         p8 = sample_patch8(gray0, u, v)
         ray_cam = np.array([(u - 80.0) / fx0 * d_true, -(v - 60.0) / fy0 * d_true, -d_true], dtype=np.float64)
-        pt_w = cam_xpos0 + cam_xmat0 @ ray_cam
+        pt_w = cam_xpos0_depth + cam_xmat0 @ ray_cam
         patches0.append({
             "id": p_idx, "u": round(u, 1), "v": round(v, 1), "rs_du": 0.0,
             "rho": round(rho_true, 3), "d_m": round(d_true, 3), "tau_ms": round(((v / 120.0) - 0.5) * 14.8, 2),
@@ -5288,6 +2716,9 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
     yolo26_mt = YOLO26MicroduckMultiTask()
     ring_map = ToroidalElevationRingMap25D()
     sep_windows = SeparatePerceptionDesktopWindows(enabled=False)
+    live_gtsam_slam = MicroduckGtsamSLAM(landmarks={})
+    live_gtsam_slam.reset(Pose2(gx0, gy0, gyaw0))
+    live_slam_fk_max_speed_mps = 0.0
     tof_range_0 = bridge.read_vl53l0x_tof_m()
     yolo26_flame0 = run_yolo26_flame_step(
         model=yolo26_mt,
@@ -5311,13 +2742,14 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
         force_dfd_doubt=True,
         optical_depth_120x160=depth0,
         tof_range_m=tof_range_0,
+        kf_id=0,
+        duck_body_yaw_rad=gyaw0,
+        gtsam_slam=live_gtsam_slam,
+        odom_delta_se2=None,
+        odom_sigmas=(0.030, 0.030, 0.0035),
+        gt_pose_for_eval_only=Pose2(gx0, gy0, gyaw0),
+        depth_origin_z_offset_m=0.005,
     )
-    live_gtsam_slam = MicroduckGtsamSLAM(landmarks={})
-    live_gtsam_slam.reset(Pose2(gx0, gy0, gyaw0))
-    last_slam_pose = Pose2(gx0, gy0, gyaw0)
-    last_pure_icp_pose = Pose2(gx0, gy0, gyaw0)
-    live_slam_fk_prev = None
-    live_slam_fk_max_speed_mps = 0.0
 
     depth_win0 = yolo26_flame0.pop("_depth_win_rgb", None)
     sem_win0 = yolo26_flame0.pop("_sem_win_rgb", None)
@@ -5359,25 +2791,23 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
 
     httpd = None
     actual_port = port
-    if "--browser" in sys.argv:
-        for p_try in range(port, port + 10):
-            try:
-                httpd = _ExclusiveThreadingHTTPServer(("127.0.0.1", p_try), _LiveInspectorHandler)
-                actual_port = p_try
-                break
-            except OSError:
-                continue
-
-        # Update out_html_path with the bound live port so VS Code Integrated Browser connects to it directly
+    for p_try in range(port, port + 10):
         try:
-            html_live_str = (
-                HTML_TEMPLATE
-                .replace("__LIVE_PORT__", str(actual_port))
-                .replace("__BENCH_JSON_PLACEHOLDER__", json.dumps(bench_data))
-            )
-            out_html_path.write_text(html_live_str, encoding="utf-8")
-        except Exception:
-            pass
+            httpd = _ExclusiveThreadingHTTPServer(("127.0.0.1", p_try), _LiveInspectorHandler)
+            actual_port = p_try
+            break
+        except OSError:
+            continue
+
+    try:
+        html_live_str = (
+            HTML_TEMPLATE
+            .replace("__LIVE_PORT__", str(actual_port))
+            .replace("__RL_SKILLS_JSON__", json.dumps(list(POLICY_ZOO.keys())))
+        )
+        out_html_path.write_text(html_live_str, encoding="utf-8")
+    except Exception:
+        pass
 
     url = f"http://127.0.0.1:{actual_port}/" if httpd is not None else out_html_path.as_uri()
     if httpd is not None:
@@ -5385,56 +2815,46 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
         t_srv.start()
 
     print("\n" + "=" * 102)
-    if "--browser" in sys.argv:
-        print(f"  OPENING LEGACY BROWSER INSPECTOR: {out_html_path} ({url})")
-    else:
-        print("  LAUNCHING NATIVE RERUN DESKTOP VISUALIZER (0.43.x) + NATIVE CONTROL DECK (ZERO BROWSER)")
+    print(f"  OPENING CONTROLS-ONLY BROWSER COMMAND DECK: {out_html_path} ({url})")
+    print("  LAUNCHING NATIVE RERUN DESKTOP VISUALIZER (ALL INFERENCES 0.43.x)")
     print("  LAUNCHING LIVE 3D MUJOCO 4.0.0 STUDIO (Close window or press Ctrl+C to stop)")
     print("=" * 102)
     if "--test-live" not in sys.argv:
-        if "--browser" in sys.argv:
-            _open_in_vscode_integrated_browser(out_html_path, url)
+        _open_in_vscode_integrated_browser(out_html_path, url)
 
     live_kf_offset = len(pre_bench_kfs)
     live_t_offset = (float(pre_bench_kfs[-1].get("t_s", 6.0)) + 0.15) if pre_bench_kfs else 0.0
 
-    if "--browser" not in sys.argv:
-        try:
-            rerun_vis = MicroduckRerunVisualizer(
-                app_id="microduck_live_2dgs",
-                spawn=("--test-live" not in sys.argv),
-                on_action=dispatch_action,
-            )
-            rerun_vis.log_world_landmarks(pre_landmarks)
-            for b_i, b_kf in enumerate(pre_bench_kfs):
-                enr_b = dict(b_kf)
-                if b_i < len(pre_gt):
-                    enr_b.setdefault("gt_xyz", pre_gt[b_i][:3])
-                if b_i < len(pre_s1):
-                    enr_b.setdefault("stage1_xyz", pre_s1[b_i][:3])
-                if b_i < len(pre_s2):
-                    enr_b.setdefault("stage2_xyz", pre_s2[b_i][:3])
-                if b_i < len(pre_s3):
-                    enr_b.setdefault("stage3_xyz", pre_s3[b_i][:3])
-                if pre_loops:
-                    enr_b.setdefault("loop_closure_links", pre_loops)
-                rerun_vis.log_keyframe(enr_b, teleop_state={"paused": True, "view_mode": "both"}, summary_meta=bench_data.get("summary"))
-            rerun_vis.reset_live_trajectories()
-            kf0_rr = dict(kf0_dict)
-            kf0_rr["kf"] = live_kf_offset
-            kf0_rr["t_s"] = round(live_t_offset + float(bridge.data.time), 2)
-            kf0_rr["_rgb_array"] = rgb0
-            kf0_rr["_rs_rgb_array"] = rgb0
-            kf0_rr["yolo26_flame"] = dict(yolo26_flame0, _depth_win_rgb=depth_win0, _sem_win_rgb=sem_win0)
-            rerun_vis.log_keyframe(kf0_rr, teleop_state=teleop_state, summary_meta=bench_data.get("summary"))
-            if "--test-live" not in sys.argv:
-                native_deck = NativeMicroduckControlDeck(
-                    on_action=dispatch_action,
-                    policy_zoo_names=list(POLICY_ZOO.keys()),
-                )
-                native_deck.start()
-        except Exception as exc_rr:
-            print(f"  [Rerun warning] {exc_rr}")
+    try:
+        rerun_vis = MicroduckRerunVisualizer(
+            app_id="microduck_live_2dgs",
+            spawn=("--test-live" not in sys.argv),
+            on_action=dispatch_action,
+        )
+        rerun_vis.log_world_landmarks(pre_landmarks)
+        for b_i, b_kf in enumerate(pre_bench_kfs):
+            enr_b = dict(b_kf)
+            if b_i < len(pre_gt):
+                enr_b.setdefault("gt_xyz", pre_gt[b_i][:3])
+            if b_i < len(pre_s1):
+                enr_b.setdefault("stage1_xyz", pre_s1[b_i][:3])
+            if b_i < len(pre_s2):
+                enr_b.setdefault("stage2_xyz", pre_s2[b_i][:3])
+            if b_i < len(pre_s3):
+                enr_b.setdefault("stage3_xyz", pre_s3[b_i][:3])
+            if pre_loops:
+                enr_b.setdefault("loop_closure_links", pre_loops)
+            rerun_vis.log_keyframe(enr_b, teleop_state={"paused": True, "view_mode": "both"}, summary_meta=bench_data.get("summary"))
+        rerun_vis.reset_live_trajectories()
+        kf0_rr = dict(kf0_dict)
+        kf0_rr["kf"] = live_kf_offset
+        kf0_rr["t_s"] = round(live_t_offset + float(bridge.data.time), 2)
+        kf0_rr["_rgb_array"] = rgb0
+        kf0_rr["_rs_rgb_array"] = rgb0
+        kf0_rr["yolo26_flame"] = dict(yolo26_flame0, _depth_win_rgb=depth_win0, _sem_win_rgb=sem_win0)
+        rerun_vis.log_keyframe(kf0_rr, teleop_state=teleop_state, summary_meta=bench_data.get("summary"))
+    except Exception as exc_rr:
+        print(f"  [Rerun warning] {exc_rr}")
 
     try:
         with _launch_mujoco4_viewer(bridge.model, bridge.data, key_callback=on_mj_key) as viewer:
@@ -5455,6 +2875,11 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
             prev_gray = gray0.copy()
             tick = 0
             live_kf_seq = live_kf_offset
+            live_slam_kf_idx = 0
+            d_gp_slam_accum = Pose2(0.0, 0.0, 0.0)
+            live_ate_s1_list: List[float] = []
+            live_ate_s2_list: List[float] = []
+            live_ate_s3_list: List[float] = []
             last_time = float(bridge.data.time)
             scale_dmvio_only = 0.78
             scale_dmvio_gp = 1.000
@@ -5478,6 +2903,7 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                 yolo26_flame0.get("ring_map", {}).get("planned_path_xyz", [])
             )
             last_planned_goal_xy: Tuple[float, float] = (0.85, -0.70)
+            last_wp_seq: int = -1
             active_zoo_spec = POLICY_ZOO.get("xgoduck_walk")
             zoo_skill_start_t: float = 0.0
             zoo_getup_pending: bool = False
@@ -5491,6 +2917,7 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                     is_paused = bool(teleop_state.get("paused", False))
                     is_patrol = teleop_state["patrol"]
                     wp_active = teleop_state["wp_active"]
+                    wp_seq = int(teleop_state.get("wp_seq", 0))
                     wp_x = teleop_state["wp_x"]
                     wp_y = teleop_state["wp_y"]
                     follow_ankle = teleop_state["follow_ankle"]
@@ -5501,7 +2928,9 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                     vx_cmd = teleop_state["vx"]
                     vy_cmd = teleop_state["vy"]
                     wz_cmd = teleop_state["wz"]
-                    manual_hyaw = teleop_state["head_yaw"]
+                    manual_hroll = float(teleop_state.get("head_roll", 0.0))
+                    manual_hpitch = float(teleop_state.get("head_pitch", 0.0))
+                    manual_hyaw = float(teleop_state.get("head_yaw", 0.0))
                     party_cmd = str(teleop_state.get("party_cmd", ""))
                     teleop_state["party_cmd"] = ""
                     req_rl_skill = str(teleop_state.get("rl_skill", ""))
@@ -5609,7 +3038,7 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                     ring_map.update_kalman_points([(0.52, -0.58, 0.14, 1e-4)])
 
                     # If the goal shifted or user clicked a waypoint, immediately run incremental D* Lite on the 2.5D mesh!
-                    if math.hypot(goal_nav_x - last_planned_goal_xy[0], goal_nav_y - last_planned_goal_xy[1]) > 0.02:
+                    if (wp_seq != last_wp_seq) or math.hypot(goal_nav_x - last_planned_goal_xy[0], goal_nav_y - last_planned_goal_xy[1]) > 0.02:
                         goal_dir_now = (goal_nav_x - cur_x, goal_nav_y - cur_y)
                         ring_map.scroll_and_forget(duck_xy=(cur_x, cur_y), goal_dir_xy=goal_dir_now, dt_s=0.01)
                         ring_map.update_kalman_points([(0.52, -0.58, 0.14, 1e-4)])
@@ -5624,6 +3053,7 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                         )
                         latest_planned_path_xyz = list(instant_plan.get("planned_path_xyz", []))
                         last_planned_goal_xy = (goal_nav_x, goal_nav_y)
+                        last_wp_seq = wp_seq
 
                     dist_goal = math.hypot(goal_nav_x - cur_x, goal_nav_y - cur_y)
                     stop_tol = 0.14 if follow_ankle else 0.065
@@ -5723,8 +3153,9 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                     head_yaw_rad = float(np.clip(desired_hyaw + scan_osc, -0.88, 0.88))
                     neck_pitch_rad = 0.14
                 else:
+                    head_roll_rad = 0.0 if auto_head else float(np.clip(manual_hroll, -0.60, 0.60))
                     head_yaw_rad = float(np.clip((0.52 * math.sin(t_sim * 2.6)) if auto_head else manual_hyaw, -0.95, 0.95))
-                    neck_pitch_rad = float(np.clip((0.03 * math.cos(t_sim * 1.4)) if auto_head else 0.0, -0.95, 0.95))
+                    neck_pitch_rad = float(np.clip((0.03 * math.cos(t_sim * 1.4)) if auto_head else manual_hpitch, -0.95, 0.95))
                 # Step 1 Map 3 Collision Reflex Override (Back-Off + Look-At)
                 if ring_map.collision_state.get("active_reflex", False):
                     rtw = ring_map.collision_state.get("reflex_twist", [-0.18, 0.0, 0.0])
@@ -5744,7 +3175,7 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                 if crouch_imminent_live and not ring_map.collision_state.get("active_reflex", False):
                     neck_pitch_rad = max(neck_pitch_rad, 0.36)
                     vx_cmd = min(vx_cmd, 0.20)
-                ctrl.command(twist=[vx_cmd, vy_cmd, wz_cmd], head=[head_roll_rad, neck_pitch_rad, head_yaw_rad, 0.0], mouth=0.0)
+                ctrl.command(twist=[vx_cmd, vy_cmd, wz_cmd], head=[0.0, neck_pitch_rad, head_yaw_rad, head_roll_rad], mouth=0.0)
                 ctrl.web_time = _RealTimeClock.monotonic()
                 bridge.step_100hz()
                 if bridge.gyro_sensor_id >= 0:
@@ -5869,7 +3300,7 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                     fk_dx_body = c_th * float(dp_fk_world_accum[0]) + s_th * float(dp_fk_world_accum[1])
                     fk_dy_body = -s_th * float(dp_fk_world_accum[0]) + c_th * float(dp_fk_world_accum[1])
                     fk_dist = math.hypot(fk_dx_body, fk_dy_body)
-                    imu_dp_norm_meas = max(0.005, fk_dist * (0.96 + float(rng.normal(0.0, 0.045))))
+                    imu_dp_norm_meas = (fk_dist * (0.96 + float(rng.normal(0.0, 0.045)))) if fk_dist > 0.0015 else 0.0
                     imu_dtheta_meas = imu_dtheta_accum
                     imu_omega_meas = imu_dtheta_meas / dt_kf
 
@@ -5950,9 +3381,20 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                                 break
                     goal_xy_live = (ankle_x, ankle_y) if follow_ankle else ((wp_x, wp_y) if wp_active else (0.85, -0.70))
                     cur_gt = Pose2(gx, gy, gyaw)
-                    slip_mult = 1.0 + 30.0 * max(0.0, live_slam_fk_max_speed_mps - 0.65)
-                    kf_odom_sigmas = (0.030 * slip_mult, 0.030 * slip_mult, 0.0035)
-                    slam_prior_pose = live_gtsam_slam.predict_next_pose(gn_out["d_gp"], is_slip=(slip_mult > 1.2))
+                    if fk_dist >= 0.0015 or abs(imu_dtheta_meas) >= 0.003:
+                        d_gp_slam_accum = d_gp_slam_accum.compose(gn_out["d_gp"])
+                    should_step_slam = (
+                        math.hypot(d_gp_slam_accum.x, d_gp_slam_accum.y) >= 0.025
+                        or abs(d_gp_slam_accum.theta) >= 0.045
+                    )
+                    if should_step_slam:
+                        slip_mult = 1.0 + 30.0 * max(0.0, live_slam_fk_max_speed_mps - 0.65)
+                        kf_odom_sigmas = (0.030 * slip_mult, 0.030 * slip_mult, 0.0035)
+                        slam_prior_pose = live_gtsam_slam.predict_next_pose(d_gp_slam_accum, is_slip=(slip_mult > 1.2))
+                    else:
+                        kf_odom_sigmas = (0.030, 0.030, 0.0035)
+                        slam_prior_pose = live_gtsam_slam.optimized_poses[-1].compose(d_gp_slam_accum)
+
                     c_gt_s, s_gt_s = math.cos(gyaw), math.sin(gyaw)
                     rel_cx_s, rel_cy_s = float(cam_xpos[0]) - gx, float(cam_xpos[1]) - gy
                     cam_body_x_s = c_gt_s * rel_cx_s + s_gt_s * rel_cy_s
@@ -5979,6 +3421,19 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                         _vp2["xyz"] = [float(_pw[0]), float(_pw[1]), float(_pw[2])]
                         vio_patches_slam.append(_vp2)
 
+                    if should_step_slam:
+                        live_slam_kf_idx += 1
+                        slam_kw = dict(
+                            kf_id=live_slam_kf_idx,
+                            duck_body_yaw_rad=slam_prior_pose.theta,
+                            gtsam_slam=live_gtsam_slam,
+                            odom_delta_se2=d_gp_slam_accum,
+                            odom_sigmas=kf_odom_sigmas,
+                            gt_pose_for_eval_only=cur_gt,
+                        )
+                    else:
+                        slam_kw = dict(gtsam_slam=None)
+
                     yolo26_flame_live = run_yolo26_flame_step(
                         model=yolo26_mt,
                         ring_map=ring_map,
@@ -6003,14 +3458,15 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                         stranger_world_xyz=(0.68, -0.46, 0.22),
                         optical_depth_120x160=depth_img,
                         tof_range_m=tof_range_live,
-                        kf_id=kf_idx,
-                        duck_body_yaw_rad=slam_prior_pose.theta,
-                        gtsam_slam=live_gtsam_slam,
-                        odom_delta_se2=gn_out["d_gp"],
-                        odom_sigmas=kf_odom_sigmas,
-                        gt_pose_for_eval_only=cur_gt,
                         depth_origin_z_offset_m=0.005,
+                        **slam_kw,
                     )
+                    if should_step_slam:
+                        d_gp_slam_accum = Pose2(0.0, 0.0, 0.0)
+                        live_slam_fk_max_speed_mps = 0.0
+                        p_g_live = live_gtsam_slam.optimized_poses[-1]
+                    else:
+                        p_g_live = slam_prior_pose
                     latest_planned_path_xyz = list(
                         yolo26_flame_live.get("ring_map", {}).get("planned_path_xyz", [])
                     )
@@ -6023,10 +3479,12 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                     if depth_win_live is not None and sem_win_live is not None:
                         sep_windows.update(depth_win_live, sem_win_live)
 
-                    p_g_live = live_gtsam_slam.optimized_poses[-1] if live_gtsam_slam.optimized_poses else slam_prior_pose
                     ate_base = math.hypot(base_pose.x - cur_gt.x, base_pose.y - cur_gt.y)
                     ate_gp = math.hypot(gp_pose.x - cur_gt.x, gp_pose.y - cur_gt.y)
                     ate_gtsam_live = math.hypot(p_g_live.x - cur_gt.x, p_g_live.y - cur_gt.y)
+                    live_ate_s1_list.append(ate_base)
+                    live_ate_s2_list.append(ate_gp)
+                    live_ate_s3_list.append(ate_gtsam_live)
                     cam_xpos_live_kf = yolo26_flame_live.get("slam_cam_xpos", cam_xpos_slam)
                     cam_xmat_live_kf = yolo26_flame_live.get("slam_cam_xmat", np.asarray(cam_xmat_slam).reshape(9))
 
@@ -6084,18 +3542,23 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
                         kf_rr["loop_closure_links"] = list(live_gtsam_slam.loop_closure_links)
                         kf_rr["yolo26_flame"] = dict(yolo26_flame_live, _depth_win_rgb=depth_win_live, _sem_win_rgb=sem_win_live)
                         rerun_vis.log_keyframe(kf_rr, teleop_state=ui_snap, summary_meta=bench_data.get("summary"))
-                    if native_deck is not None:
-                        native_deck.update_state(ui_snap)
 
                     sub_frames_rgb.clear()
                     sub_cam_yaws.clear()
                     imu_dtheta_accum = 0.0
                     dp_fk_world_accum[:] = 0.0
-                    live_slam_fk_max_speed_mps = 0.0
+                    if not should_step_slam:
+                        live_slam_fk_max_speed_mps = 0.0
                     contact_switched = False
                     last_time = t_now
 
-                if "--test-live" in sys.argv and tick >= (750 if "--test-live-long" in sys.argv else 30):
+                test_tick_limit = 750 if "--test-live-long" in sys.argv else (160 if "--patrol" in sys.argv else 30)
+                if "--test-live" in sys.argv and tick >= test_tick_limit:
+                    if live_ate_s3_list:
+                        r1 = float(np.sqrt(np.mean(np.square(live_ate_s1_list))))
+                        r2 = float(np.sqrt(np.mean(np.square(live_ate_s2_list))))
+                        r3 = float(np.sqrt(np.mean(np.square(live_ate_s3_list))))
+                        print(f"Live ATE RMSE -> Stage1={r1:.4f}m, Stage2={r2:.4f}m, Stage3={r3:.4f}m (n_slam_kf={live_slam_kf_idx}, n_eval={len(live_ate_s3_list)})")
                     break
 
                 elapsed = time.perf_counter() - t0
@@ -6106,8 +3569,6 @@ def run_live_mujoco_and_inspector(bench_data: dict, out_html_path: Path, port: i
     finally:
         if rerun_vis is not None:
             rerun_vis.close()
-        if native_deck is not None:
-            native_deck.stop()
         sep_windows.close()
         xgo_controller_mod.time = orig_time
         if renderer is not None:
@@ -6124,14 +3585,13 @@ def main() -> None:
     print(f"\n  -> Saved native Rerun 2DGS + GTSAM recording to: {out_rrd_path}")
 
     out_html_path = ROOT_DIR / "docs" / "Microduck visualizer.html"
-    if "--browser" in sys.argv:
-        html_str = (
-            HTML_TEMPLATE
-            .replace("__LIVE_PORT__", "9530")
-            .replace("__BENCH_JSON_PLACEHOLDER__", json.dumps(bench_data))
-        )
-        out_html_path.write_text(html_str, encoding="utf-8")
-        print(f"  -> Saved interactive HTML inspector to: {out_html_path}")
+    html_str = (
+        HTML_TEMPLATE
+        .replace("__LIVE_PORT__", "9530")
+        .replace("__RL_SKILLS_JSON__", json.dumps(list(POLICY_ZOO.keys())))
+    )
+    out_html_path.write_text(html_str, encoding="utf-8")
+    print(f"  -> Saved Controls-Only Command Deck to: {out_html_path}")
 
     if "--batch" not in sys.argv:
         run_live_mujoco_and_inspector(bench_data, out_html_path, port=9530)
